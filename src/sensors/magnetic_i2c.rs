@@ -72,6 +72,39 @@ pub struct MagneticSensorI2CConfig {
     pub lsb_shift: u8,
 }
 
+/// Typical configuration for the 12-bit AMS AS5600 magnetic sensor over I2C interface (address 0x36).
+pub const AS5600_I2C: MagneticSensorI2CConfig = MagneticSensorI2CConfig {
+    chip_address: 0x36,
+    bit_resolution: 12,
+    angle_register: 0x0C,
+    msb_mask: 0x0F,
+    msb_shift: 8,
+    lsb_mask: 0xFF,
+    lsb_shift: 0,
+};
+
+/// Typical configuration for the 14-bit AMS AS5048B magnetic sensor over I2C interface (address 0x40).
+pub const AS5048_I2C: MagneticSensorI2CConfig = MagneticSensorI2CConfig {
+    chip_address: 0x40,
+    bit_resolution: 14,
+    angle_register: 0xFE,
+    msb_mask: 0xFF,
+    msb_shift: 6,
+    lsb_mask: 0x3F,
+    lsb_shift: 0,
+};
+
+/// Typical configuration for the 14-bit MagnTek MT6701 magnetic sensor over I2C interface (address 0x06).
+pub const MT6701_I2C: MagneticSensorI2CConfig = MagneticSensorI2CConfig {
+    chip_address: 0x06,
+    bit_resolution: 14,
+    angle_register: 0x03,
+    msb_mask: 0xFF,
+    msb_shift: 6,
+    lsb_mask: 0xFC,
+    lsb_shift: 2,
+};
+
 /// I²C magnetic position sensor.
 ///
 /// Ports the upstream `MagneticSensorI2C` class
@@ -132,6 +165,16 @@ impl<C: Clock, I2C: i2c::I2c> MagneticSensorI2C<C, I2C> {
             curr_wire_error: Cell::new(0),
             _clock: core::marker::PhantomData,
         }
+    }
+
+    /// Construct an AS5600 magnetic position sensor with default I2C configuration.
+    pub fn as5600(i2c: I2C) -> Self {
+        Self::new(i2c, AS5600_I2C)
+    }
+
+    /// Construct an AS5048B magnetic position sensor with default I2C configuration.
+    pub fn as5048b(i2c: I2C) -> Self {
+        Self::new(i2c, AS5048_I2C)
     }
 
     /// Seed the base state with two `get_sensor_angle()`

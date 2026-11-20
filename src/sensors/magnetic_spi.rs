@@ -80,6 +80,45 @@ pub struct MagneticSensorSPIConfig {
     pub command_parity_bit: u8,
 }
 
+/// Typical configuration for the 14-bit AMS AS5147 / AS5048A / AS5047P magnetic sensor over SPI.
+pub const AS5147_SPI: MagneticSensorSPIConfig = MagneticSensorSPIConfig {
+    spi_mode: 1,
+    clock_speed: 1_000_000,
+    bit_resolution: 14,
+    angle_register: 0x3FFF,
+    data_start_bit: 13,
+    command_rw_bit: 14,
+    command_parity_bit: 15,
+};
+
+/// Configuration alias for AS5048A over SPI.
+pub const AS5048_SPI: MagneticSensorSPIConfig = AS5147_SPI;
+
+/// Configuration alias for AS5047P over SPI.
+pub const AS5047_SPI: MagneticSensorSPIConfig = AS5147_SPI;
+
+/// Typical configuration for the 14-bit Monolithic Power MA730 magnetic sensor over SPI.
+pub const MA730_SPI: MagneticSensorSPIConfig = MagneticSensorSPIConfig {
+    spi_mode: 0,
+    clock_speed: 1_000_000,
+    bit_resolution: 14,
+    angle_register: 0x0000,
+    data_start_bit: 15,
+    command_rw_bit: 0,
+    command_parity_bit: 0,
+};
+
+/// Typical configuration for the 14-bit MagnTek MT6701 magnetic sensor over SPI.
+pub const MT6701_SPI: MagneticSensorSPIConfig = MagneticSensorSPIConfig {
+    spi_mode: 0,
+    clock_speed: 1_000_000,
+    bit_resolution: 14,
+    angle_register: 0x03,
+    data_start_bit: 15,
+    command_rw_bit: 0,
+    command_parity_bit: 0,
+};
+
 // ---------------------------------------------------------------------------
 // MagneticSensorSPI
 // ---------------------------------------------------------------------------
@@ -138,6 +177,21 @@ impl<C: Clock, SPI: spi::SpiDevice<u16>> MagneticSensorSPI<C, SPI> {
             spi: RefCell::new(spi),
             _clock: core::marker::PhantomData,
         }
+    }
+
+    /// Construct an AS5047P / AS5147 / AS5048A magnetic position sensor with default SPI configuration.
+    pub fn as5047p(spi: SPI) -> Self {
+        Self::new(spi, AS5047_SPI)
+    }
+
+    /// Construct an MA730 magnetic position sensor with default SPI configuration.
+    pub fn ma730(spi: SPI) -> Self {
+        Self::new(spi, MA730_SPI)
+    }
+
+    /// Construct an MT6701 magnetic position sensor with default SPI configuration.
+    pub fn mt6701(spi: SPI) -> Self {
+        Self::new(spi, MT6701_SPI)
     }
 
     /// Seed the base state with two `get_sensor_angle()`

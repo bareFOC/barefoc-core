@@ -136,6 +136,16 @@ pub const REG_MOTORx_SENSOR_DIRECTION: usize = 0x12;
 pub const REG_MOTORx_SENSOR_TYPE: usize = 0x13;
 #[allow(non_upper_case_globals)]
 pub const REG_MOTORx_VOLTAGE_ALIGN: usize = 0x14;
+
+// Numerical values for REG_MOTORx_SENSOR_TYPE
+pub const SENSOR_TYPE_DEFAULT: u8 = 0;
+pub const SENSOR_TYPE_AS5600: u8 = 1;
+pub const SENSOR_TYPE_AS5048B: u8 = 2;
+pub const SENSOR_TYPE_MT6701: u8 = 3;
+pub const SENSOR_TYPE_AS5047P: u8 = 4;
+pub const SENSOR_TYPE_ENCODER_QEI: u8 = 5;
+pub const SENSOR_TYPE_HALL: u8 = 6;
+pub const SENSOR_TYPE_VIRTUAL: u8 = 7;
 #[allow(non_upper_case_globals)]
 pub const REG_MOTORx_HOMING_OFFSET: usize = 0x18;
 #[allow(non_upper_case_globals)]
