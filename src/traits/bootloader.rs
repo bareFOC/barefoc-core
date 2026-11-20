@@ -13,6 +13,7 @@
 ///
 /// Implementors only report a layout. Trigger decoding, cookie writing and
 /// system reset stay in the HAL / application so this crate remains portable.
+#[cfg(feature = "boot")]
 pub trait BootTargetProvider {
     /// Flash / SRAM layout used to locate the bootloader and its mailbox.
     fn boot_target(&self) -> crate::boot::BootTarget;

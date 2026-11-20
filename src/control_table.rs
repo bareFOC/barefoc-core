@@ -83,19 +83,30 @@ pub const REG_MODEL_NUMBER: usize = 0x00;
 pub const REG_FIRMWARE_VERSION: usize = 0x02;
 pub const REG_PROTOCOL_VERSION: usize = 0x03;
 
-// Board Identity
+// Board Identity & Bootloader Control
 pub const REG_HARDWARE_UID: usize = 0x04;
+pub const REG_NODE_ID: usize = 0x06;
+pub const NODE_ID: usize = REG_NODE_ID;
 pub const REG_BOARD_NODE_ID: usize = 0x10;
-pub const REG_NODE_ID: usize = REG_BOARD_NODE_ID;
+pub const REG_CMD_REBOOT_BOOTLOADER: usize = 0x0B;
+pub const CMD_REBOOT_BOOTLOADER_REG: usize = REG_CMD_REBOOT_BOOTLOADER;
+pub const REG_CMD_RUN_CALIBRATION: usize = 0x0C;
+pub const CMD_RUN_CALIBRATION_REG: usize = REG_CMD_RUN_CALIBRATION;
 pub const REG_BOARD_NAME: usize = 0x11;
 
 // Joint Identity Slots (4x)
 pub const REG_JOINT0_ADDR: usize = 0x20;
 pub const REG_JOINT0_NAME: usize = 0x21;
+pub const REG_CALIBRATION_VOLTAGE: usize = 0x24;
+pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
+pub const REG_CALIBRATION_VALID: usize = 0x25;
+pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
 pub const REG_JOINT1_ADDR: usize = 0x30;
 pub const REG_JOINT1_NAME: usize = 0x31;
 pub const REG_JOINT2_ADDR: usize = 0x40;
 pub const REG_JOINT2_NAME: usize = 0x41;
+pub const REG_KP_VELOCITY: usize = 0x48;
+pub const KP_VELOCITY: usize = REG_KP_VELOCITY;
 pub const REG_JOINT3_ADDR: usize = 0x50;
 pub const REG_JOINT3_NAME: usize = 0x51;
 
@@ -181,14 +192,66 @@ pub const REG_MOVING: usize = 0x160;
 pub const REG_MULTI_TURN_REVOLUTIONS: usize = 0x162;
 pub const REG_MULTI_TURN_ANGLE: usize = 0x166;
 
-/// Trigger value written to `RebootCommand` (0x63) to request BareBoot Katapult bootloader.
+/// Cross-reset RAM mailbox token (Katapult / BareBoot).
+pub const CROSS_RESET_MAILBOX_TOKEN: u64 = 0x5984_E3FA_6CA1_589B;
+
+/// Alias for [`CROSS_RESET_MAILBOX_TOKEN`].
+pub const BAREBOOT_MAILBOX_TOKEN: u64 = CROSS_RESET_MAILBOX_TOKEN;
+
+/// Value written to `REG_CMD_REBOOT_BOOTLOADER` (0x0B) to request warm reset into BareBoot.
+pub const CMD_BOOTLOADER_REBOOT: u8 = 0x01;
+
+/// Value written to `REG_CMD_RUN_CALIBRATION` (0x0C) to initiate guided runtime calibration.
+pub const CMD_RUN_CALIBRATION: u8 = 0x01;
+
+/// Trigger value written to `RebootCommand` (0x63/0x123) to request BareBoot Katapult bootloader.
 pub const CMD_REBOOT_BOOTLOADER: u8 = 0xF0;
 
-/// Trigger value written to `SaveConfigCommand` (0x64) to commit EEPROM area to Flash.
+/// Trigger value written to `SaveConfigCommand` (0x64/0x124) to commit EEPROM area to Flash.
 pub const CMD_SAVE_CONFIG: u8 = 0x55;
 
-/// Trigger value written to `SaveConfigCommand` (0x64) to restore hardcoded factory defaults.
+/// Trigger value written to `SaveConfigCommand` (0x64/0x124) to restore hardcoded factory defaults.
 pub const CMD_FACTORY_RESET: u8 = 0xAA;
+
+/// Write the cross-reset SRAM mailbox cookie (`0x5984E3FA6CA1589B`) to the specified address.
+///
+/// # Safety
+///
+/// `mailbox_addr` must be an 8-byte aligned valid SRAM location preserved across system reset.
+pub unsafe fn set_ram_mailbox_token(mailbox_addr: usize) {
+    let ptr = mailbox_addr as *mut u64;
+    core::ptr::write_volatile(ptr, CROSS_RESET_MAILBOX_TOKEN);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Alias for [`set_ram_mailbox_token`].
+///
+/// # Safety
+///
+/// See [`set_ram_mailbox_token`].
+pub unsafe fn set_cross_reset_mailbox_token(mailbox_addr: usize) {
+    set_ram_mailbox_token(mailbox_addr);
+}
+
+/// Perform a warm system reset into BareBoot after writing the cross-reset mailbox token.
+///
+/// Orders memory accesses with a compiler fence and executes architecture system reset
+/// (e.g. `SYSRESETREQ` on Cortex-M).
+///
+/// # Safety
+///
+/// `mailbox_addr` must be an 8-byte aligned valid SRAM address.
+pub unsafe fn warm_system_reset(mailbox_addr: usize) -> ! {
+    set_ram_mailbox_token(mailbox_addr);
+    #[cfg(target_arch = "arm")]
+    {
+        const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
+        core::ptr::write_volatile(SCB_AIRCR, (0x05FA << 16) | (1 << 2));
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
 
 /// MultiBus calibration register offset.
 pub const REG_CALIB_CMD: usize = 0xB0;
@@ -313,6 +376,19 @@ impl Default for ControlTable {
 }
 
 impl ControlTable {
+    /// Register offset for device bus target address (`0x06`).
+    pub const NODE_ID: usize = REG_NODE_ID;
+    /// Register offset for warm bootloader reboot command (`0x0B`).
+    pub const CMD_REBOOT_BOOTLOADER: usize = REG_CMD_REBOOT_BOOTLOADER;
+    /// Register offset for interactive guided calibration trigger (`0x0C`).
+    pub const CMD_RUN_CALIBRATION: usize = REG_CMD_RUN_CALIBRATION;
+    /// Register offset for calibration voltage safe clamp (`0x24`).
+    pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
+    /// Register offset for calibration validity status flag (`0x25`).
+    pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
+    /// Register offset for velocity loop proportional gain Kp (`0x48`).
+    pub const KP_VELOCITY: usize = REG_KP_VELOCITY;
+
     /// Create a zero-initialized Control Table.
     pub const fn empty() -> Self {
         Self {
@@ -333,11 +409,17 @@ impl ControlTable {
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
         self.write_u8(REG_FIRMWARE_VERSION, 0x01);
         self.write_u8(REG_PROTOCOL_VERSION, 0x02);
-        self.write_u8(REG_BOARD_NODE_ID, 0x40); // Default address 0x40
+        self.write_u8(REG_NODE_ID, 0x40); // Default address 0x40 (offset 0x06)
+        self.write_u8(REG_BOARD_NODE_ID, 0x40); // Default address 0x40 (offset 0x10)
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0x00);
+        self.write_u8(REG_CMD_RUN_CALIBRATION, 0x00);
         self.write_u8(REG_JOINT0_ADDR, 0);
         self.write_u8(REG_JOINT1_ADDR, 1);
         self.write_u8(REG_JOINT2_ADDR, 2);
         self.write_u8(REG_JOINT3_ADDR, 3);
+        self.write_f32(REG_CALIBRATION_VOLTAGE, 1.5);
+        self.write_u8(REG_CALIBRATION_VALID, 0x00);
+        self.write_f32(REG_KP_VELOCITY, 0.5);
 
         // Linear 4-Axis Motor Bank Defaults (0x60..0xDF)
         for i in 0..4 {
@@ -514,12 +596,18 @@ impl ControlTable {
 
     /// Read board node ID (device address, 0..127).
     pub fn board_node_id(&self) -> u8 {
-        self.read_u8(REG_BOARD_NODE_ID)
+        let b = self.read_u8(REG_BOARD_NODE_ID);
+        if b != 0 {
+            b
+        } else {
+            self.read_u8(REG_NODE_ID)
+        }
     }
 
     /// Set board node ID (device address, 0..127).
     pub fn set_board_node_id(&mut self, id: u8) {
         self.write_u8(REG_BOARD_NODE_ID, id);
+        self.write_u8(REG_NODE_ID, id);
     }
 
     /// Read joint servo address (0..127) for joint `index` (0..3).
@@ -755,11 +843,112 @@ impl ControlTable {
     }
 
     pub fn node_id(&self) -> u8 {
-        self.read_u8(REG_NODE_ID)
+        let n = self.read_u8(REG_NODE_ID);
+        if n != 0 {
+            n
+        } else {
+            self.read_u8(REG_BOARD_NODE_ID)
+        }
     }
 
     pub fn set_node_id(&mut self, id: u8) {
         self.write_u8(REG_NODE_ID, id);
+        self.write_u8(REG_BOARD_NODE_ID, id);
+    }
+
+    /// Check if a bootloader reboot command was written (`0x01` to offset `0x0B` or `0xF0` to `0x123`).
+    pub fn is_reboot_bootloader_requested(&self) -> bool {
+        self.read_u8(REG_CMD_REBOOT_BOOTLOADER) == CMD_BOOTLOADER_REBOOT
+            || self.read_u8(REG_REBOOT_CMD) == CMD_REBOOT_BOOTLOADER
+    }
+
+    /// Clear bootloader reboot command register.
+    pub fn clear_reboot_bootloader_request(&mut self) {
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0);
+        self.write_u8(REG_REBOOT_CMD, 0);
+    }
+
+    /// Check and clear bootloader reboot command request.
+    pub fn check_and_clear_reboot_bootloader(&mut self) -> bool {
+        if self.is_reboot_bootloader_requested() {
+            self.clear_reboot_bootloader_request();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Issue a request to reboot into BareBoot bootloader via Register 0x0B.
+    pub fn request_bootloader_reboot(&mut self) {
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, CMD_BOOTLOADER_REBOOT);
+    }
+
+    /// Check if guided calibration was requested (`0x01` to offset `0x0C` or `0x01` to `0xB0`).
+    pub fn is_calibration_requested(&self) -> bool {
+        self.read_u8(REG_CMD_RUN_CALIBRATION) == CMD_RUN_CALIBRATION
+            || self.read_u8(REG_CALIB_CMD) == CMD_CALIB_ALIGN
+    }
+
+    /// Clear calibration command request.
+    pub fn clear_calibration_request(&mut self) {
+        self.write_u8(REG_CMD_RUN_CALIBRATION, 0);
+        self.write_u8(REG_CALIB_CMD, 0);
+    }
+
+    /// Check and clear calibration command request.
+    pub fn check_and_clear_calibration_request(&mut self) -> bool {
+        if self.is_calibration_requested() {
+            self.clear_calibration_request();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Request execution of guided motor calibration via Register 0x0C.
+    pub fn request_calibration(&mut self) {
+        self.write_u8(REG_CMD_RUN_CALIBRATION, CMD_RUN_CALIBRATION);
+    }
+
+    /// Read calibration safety voltage clamp (f32, V, default 1.5 V).
+    pub fn calibration_voltage(&self) -> f32 {
+        let v = self.read_f32(REG_CALIBRATION_VOLTAGE);
+        if v <= 0.0 || v.is_nan() {
+            1.5
+        } else {
+            v
+        }
+    }
+
+    /// Set calibration safety voltage clamp (f32, V).
+    pub fn set_calibration_voltage(&mut self, volts: f32) {
+        self.write_f32(REG_CALIBRATION_VOLTAGE, volts);
+    }
+
+    /// Check if calibration validity flag is set.
+    pub fn is_calibration_valid(&self) -> bool {
+        self.read_u8(REG_CALIBRATION_VALID) == 1
+    }
+
+    /// Set or clear calibration validity flag.
+    pub fn set_calibration_valid(&mut self, valid: bool) {
+        self.write_u8(REG_CALIBRATION_VALID, if valid { 1 } else { 0 });
+    }
+
+    /// Read velocity loop proportional gain Kp (Register 0x48 or 0x118).
+    pub fn vel_p_gain(&self) -> f32 {
+        let v = self.read_f32(REG_KP_VELOCITY);
+        if v != 0.0 {
+            v
+        } else {
+            self.read_f32(REG_VEL_P_GAIN)
+        }
+    }
+
+    /// Set velocity loop proportional gain Kp (updates both Register 0x48 and 0x118).
+    pub fn set_vel_p_gain(&mut self, gain: f32) {
+        self.write_f32(REG_KP_VELOCITY, gain);
+        self.write_f32(REG_VEL_P_GAIN, gain);
     }
 
     pub fn operating_mode(&self) -> OperatingMode {
@@ -987,6 +1176,56 @@ impl ControlTable {
     /// Set measured shaft / joint position (rad) in `REG_PRESENT_POSITION` (0x144).
     pub fn set_present_position(&mut self, val: f32) {
         self.write_f32(REG_PRESENT_POSITION, val);
+    }
+
+    /// Read measured shaft velocity (rad/s) from `REG_PRESENT_VELOCITY` (0x148).
+    pub fn present_velocity(&self) -> f32 {
+        self.read_f32(REG_PRESENT_VELOCITY)
+    }
+
+    /// Set measured shaft velocity (rad/s) in `REG_PRESENT_VELOCITY` (0x148).
+    pub fn set_present_velocity(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_VELOCITY, val);
+    }
+
+    /// Read measured motor current (A) from `REG_PRESENT_CURRENT` (0x14C).
+    pub fn present_current(&self) -> f32 {
+        self.read_f32(REG_PRESENT_CURRENT)
+    }
+
+    /// Set measured motor current (A) in `REG_PRESENT_CURRENT` (0x14C).
+    pub fn set_present_current(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_CURRENT, val);
+    }
+
+    /// Read applied phase voltage (V) from `REG_PRESENT_VOLTAGE` (0x150).
+    pub fn present_voltage(&self) -> f32 {
+        self.read_f32(REG_PRESENT_VOLTAGE)
+    }
+
+    /// Set applied phase voltage (V) in `REG_PRESENT_VOLTAGE` (0x150).
+    pub fn set_present_voltage(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_VOLTAGE, val);
+    }
+
+    /// Read measured bus voltage (V) from `REG_PRESENT_BUS_VOLTAGE` (0x154).
+    pub fn present_bus_voltage(&self) -> f32 {
+        self.read_f32(REG_PRESENT_BUS_VOLTAGE)
+    }
+
+    /// Set measured bus voltage (V) in `REG_PRESENT_BUS_VOLTAGE` (0x154).
+    pub fn set_present_bus_voltage(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_BUS_VOLTAGE, val);
+    }
+
+    /// Read measured stage/MCU temperature (deg C) from `REG_PRESENT_TEMPERATURE` (0x142).
+    pub fn present_temperature(&self) -> f32 {
+        self.read_u16(REG_PRESENT_TEMPERATURE) as f32
+    }
+
+    /// Set measured stage/MCU temperature (deg C) in `REG_PRESENT_TEMPERATURE` (0x142).
+    pub fn set_present_temperature(&mut self, val: f32) {
+        self.write_u16(REG_PRESENT_TEMPERATURE, val as u16);
     }
 }
 
@@ -1317,5 +1556,83 @@ mod tests {
         assert!((restored.motor_phase_resistance(3) - 1.2).abs() < 1e-6);
         assert!((restored.motor_zero_electric_angle(3) - -2.1).abs() < 1e-5);
         assert_eq!(restored.motor_sensor_direction(3), 255);
+    }
+
+    #[test]
+    fn test_universal_control_table_extensions_and_bootloader_tokens() {
+        // 1. Verify register offset assignments
+        assert_eq!(REG_NODE_ID, 0x06);
+        assert_eq!(NODE_ID, 0x06);
+        assert_eq!(ControlTable::NODE_ID, 0x06);
+
+        assert_eq!(REG_CMD_REBOOT_BOOTLOADER, 0x0B);
+        assert_eq!(ControlTable::CMD_REBOOT_BOOTLOADER, 0x0B);
+
+        assert_eq!(REG_CMD_RUN_CALIBRATION, 0x0C);
+        assert_eq!(ControlTable::CMD_RUN_CALIBRATION, 0x0C);
+
+        assert_eq!(REG_CALIBRATION_VOLTAGE, 0x24);
+        assert_eq!(ControlTable::CALIBRATION_VOLTAGE, 0x24);
+
+        assert_eq!(REG_CALIBRATION_VALID, 0x25);
+        assert_eq!(ControlTable::CALIBRATION_VALID, 0x25);
+
+        assert_eq!(REG_KP_VELOCITY, 0x48);
+        assert_eq!(ControlTable::KP_VELOCITY, 0x48);
+
+        // 2. Default values
+        let mut table = ControlTable::new();
+        assert_eq!(table.node_id(), 0x40);
+        assert_eq!(table.read_u8(REG_NODE_ID), 0x40);
+        assert_eq!(table.calibration_voltage(), 1.5);
+        assert!(!table.is_calibration_valid());
+        assert!(!table.is_reboot_bootloader_requested());
+        assert!(!table.is_calibration_requested());
+
+        // 3. Node ID modification
+        table.set_node_id(0x28);
+        assert_eq!(table.node_id(), 0x28);
+        assert_eq!(table.read_u8(REG_NODE_ID), 0x28);
+
+        // 4. Remote bootloader invocation via Register 0x0B
+        table.write_u8(REG_CMD_REBOOT_BOOTLOADER, CMD_BOOTLOADER_REBOOT);
+        assert!(table.is_reboot_bootloader_requested());
+        assert!(table.check_and_clear_reboot_bootloader());
+        assert!(!table.is_reboot_bootloader_requested());
+        assert_eq!(table.read_u8(REG_CMD_REBOOT_BOOTLOADER), 0);
+
+        // 5. Cross-reset RAM mailbox token
+        assert_eq!(CROSS_RESET_MAILBOX_TOKEN, 0x5984_E3FA_6CA1_589B);
+        assert_eq!(BAREBOOT_MAILBOX_TOKEN, 0x5984_E3FA_6CA1_589B);
+        let mut mailbox_buf = [0u64; 2];
+        let mailbox_ptr = mailbox_buf.as_mut_ptr() as usize;
+        unsafe {
+            set_ram_mailbox_token(mailbox_ptr);
+        }
+        assert_eq!(mailbox_buf[0], 0x5984_E3FA_6CA1_589B);
+
+        // 6. Calibration commands and voltage clamps
+        table.request_calibration();
+        assert!(table.is_calibration_requested());
+        assert!(table.check_and_clear_calibration_request());
+        assert!(!table.is_calibration_requested());
+
+        table.set_calibration_voltage(2.2);
+        assert!((table.calibration_voltage() - 2.2).abs() < 1e-6);
+        assert!((table.read_f32(REG_CALIBRATION_VOLTAGE) - 2.2).abs() < 1e-6);
+
+        table.set_calibration_valid(true);
+        assert!(table.is_calibration_valid());
+        assert_eq!(table.read_u8(REG_CALIBRATION_VALID), 1);
+
+        // 7. Velocity gain direct update at 0x48
+        table.set_vel_p_gain(4.25);
+        assert!((table.vel_p_gain() - 4.25).abs() < 1e-6);
+        assert!((table.read_f32(REG_KP_VELOCITY) - 4.25).abs() < 1e-6);
+        assert!((table.read_f32(REG_VEL_P_GAIN) - 4.25).abs() < 1e-6);
+
+        // 8. Offset bounds clamping
+        assert_eq!(table.read_u8(CONTROL_TABLE_SIZE + 10), 0);
+        table.write_u8(CONTROL_TABLE_SIZE + 10, 0xFF); // Safe out of bounds write
     }
 }

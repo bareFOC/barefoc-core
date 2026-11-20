@@ -39,6 +39,9 @@ pub mod traits;
 pub mod control_table;
 pub use control_table::ControlTable;
 
+pub mod macros;
+pub use macros::UnifiedTransportBridge;
+
 #[cfg(feature = "boot")]
 pub mod boot;
 

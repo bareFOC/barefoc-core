@@ -249,6 +249,19 @@ where
 
         1
     }
+
+    /// Executes the guided calibration state machine with low-voltage safe clamp (`CALIBRATION_VOLTAGE`),
+    /// detects direction and pole pairs, commits measured zero angle to ControlTable and Flash storage,
+    /// and transitions the motor to Ready for silent fast boot.
+    pub fn run_calibration<ST: ConfigStorage>(
+        &mut self,
+        table: &mut ControlTable,
+        axis_index: usize,
+        mut storage: Option<&mut ST>,
+    ) -> Result<(), crate::motor::calibration::CalibrationError> {
+        let mut sm = crate::motor::calibration::CalibrationStateMachine::new();
+        sm.run(self, table, axis_index, storage.as_deref_mut(), self.clock)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -18,8 +18,10 @@
 
 pub mod base;
 pub mod bldc;
+pub mod calibration;
 pub mod enums;
 pub mod hybrid_stepper;
 pub mod stepper;
 
+pub use calibration::{CalibrationError, CalibrationStateMachine, CalibrationStep};
 pub use enums::MotorStatus;
