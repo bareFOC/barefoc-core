@@ -190,6 +190,21 @@ pub const CMD_SAVE_CONFIG: u8 = 0x55;
 /// Trigger value written to `SaveConfigCommand` (0x64) to restore hardcoded factory defaults.
 pub const CMD_FACTORY_RESET: u8 = 0xAA;
 
+/// MultiBus calibration register offset.
+pub const REG_CALIB_CMD: usize = 0xB0;
+
+/// Trigger electrical alignment (ALIGN) and auto-commit to Flash.
+pub const CMD_CALIB_ALIGN: u8 = 0x01;
+
+/// Trigger step sweep calibration.
+pub const CMD_CALIB_SWEEP: u8 = 0x02;
+
+/// Trigger manual Flash commit.
+pub const CMD_CALIB_SAVE: u8 = 0x03;
+
+/// Record current position as mechanical homing offset.
+pub const CMD_CALIB_SET_ORIGIN: u8 = 0x04;
+
 /// Standardized smart servo operating modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -942,6 +957,36 @@ impl ControlTable {
         } else {
             self.clear_error_flag(error_flags::OVERVOLTAGE);
         }
+    }
+
+    /// Read calibration command byte from `REG_CALIB_CMD` (0xB0).
+    pub fn calib_cmd(&self) -> u8 {
+        self.read_u8(REG_CALIB_CMD)
+    }
+
+    /// Write calibration command byte to `REG_CALIB_CMD` (0xB0).
+    pub fn set_calib_cmd(&mut self, val: u8) {
+        self.write_u8(REG_CALIB_CMD, val);
+    }
+
+    /// Read global / primary joint homing offset (rad) from `REG_HOMING_OFFSET` (0xE4).
+    pub fn homing_offset(&self) -> f32 {
+        self.read_f32(REG_HOMING_OFFSET)
+    }
+
+    /// Set global / primary joint homing offset (rad) in `REG_HOMING_OFFSET` (0xE4).
+    pub fn set_homing_offset(&mut self, val: f32) {
+        self.write_f32(REG_HOMING_OFFSET, val);
+    }
+
+    /// Read measured shaft / joint position (rad) from `REG_PRESENT_POSITION` (0x144).
+    pub fn present_position(&self) -> f32 {
+        self.read_f32(REG_PRESENT_POSITION)
+    }
+
+    /// Set measured shaft / joint position (rad) in `REG_PRESENT_POSITION` (0x144).
+    pub fn set_present_position(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_POSITION, val);
     }
 }
 

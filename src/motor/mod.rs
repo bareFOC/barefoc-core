@@ -21,3 +21,5 @@ pub mod bldc;
 pub mod enums;
 pub mod hybrid_stepper;
 pub mod stepper;
+
+pub use enums::MotorStatus;

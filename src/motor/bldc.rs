@@ -32,6 +32,7 @@
 #![allow(clippy::approx_constant, clippy::excessive_precision)]
 
 use crate::common::time::Clock;
+use crate::control_table::ControlTable;
 use crate::math::{self, _2PI, _PI_6, _SQRT3, _SQRT3_2, _HIGH_IMPEDANCE, DQCurrent};
 use crate::motor::base::{FOCMotor, MotorConfig};
 use crate::motor::enums::{
@@ -40,6 +41,7 @@ use crate::motor::enums::{
 use crate::traits::current_sense::CurrentSense;
 use crate::traits::driver::{BLDCDriver, PhaseState};
 use crate::traits::sensor::{Direction, Sensor};
+use crate::traits::storage::ConfigStorage;
 
 // ---------------------------------------------------------------------------
 // Trapezoidal commutation tables
@@ -117,7 +119,7 @@ where
     CS: CurrentSense,
     C: Clock,
 {
-    cfg: MotorConfig<C>,
+    pub config: MotorConfig<C>,
     pub driver: Option<D>,
     sensor: Option<S>,
     current_sense: Option<CS>,
@@ -143,21 +145,109 @@ where
     /// [`_SQRT3`](crate::math::_SQRT3) per the upstream
     /// `BLDCMotor::estimateBEMF` formula.
     pub fn new(pp: i32, r: f32, kv: f32, lq: f32, ld: f32, clock: &'clk C) -> Self {
-        let mut cfg = MotorConfig::new(clock);
-        cfg.pole_pairs = pp;
-        cfg.phase_resistance = r;
-        cfg.KV_rating = kv;
-        cfg.axis_inductance = DQCurrent { d: ld, q: lq };
-        cfg.phase_inductance = lq;
-        cfg.torque_controller = TorqueControlType::voltage;
-        cfg.bemf_coefficient = _SQRT3;
+        let mut config = MotorConfig::new(clock);
+        config.pole_pairs = pp;
+        config.phase_resistance = r;
+        config.KV_rating = kv;
+        config.axis_inductance = DQCurrent { d: ld, q: lq };
+        config.phase_inductance = lq;
+        config.torque_controller = TorqueControlType::voltage;
+        config.bemf_coefficient = _SQRT3;
         Self {
-            cfg,
+            config,
             driver: None,
             sensor: None,
             current_sense: None,
             clock,
         }
+    }
+
+    /// Access the motor configuration.
+    pub fn config(&self) -> &MotorConfig<C> {
+        &self.config
+    }
+
+    /// Mutable access to the motor configuration.
+    pub fn config_mut(&mut self) -> &mut MotorConfig<C> {
+        &mut self.config
+    }
+
+    /// Hydrate configuration and calibration from a standardized ControlTable.
+    pub fn hydrate_from_control_table(&mut self, table: &ControlTable, axis_index: usize) {
+        self.config.hydrate_from_control_table(table, axis_index);
+    }
+
+    /// Synchronize configuration and calibration back to a standardized ControlTable.
+    pub fn sync_to_control_table(&self, table: &mut ControlTable, axis_index: usize) {
+        self.config.sync_to_control_table(table, axis_index);
+    }
+
+    /// Set mechanical origin homing offset from the current shaft angle.
+    pub fn set_origin(&mut self, table: &mut ControlTable, axis_index: usize) {
+        if let Some(s) = self.sensor.as_mut() {
+            s.update(self.clock);
+        }
+        let pos = self.shaft_angle();
+        self.config.homing_offset = pos;
+        self.config.sensor_offset = pos;
+        table.set_motor_homing_offset(axis_index, pos);
+        table.set_homing_offset(pos);
+    }
+
+    /// Set mechanical origin homing offset and optionally commit to flash storage.
+    pub fn set_origin_and_commit<ST: ConfigStorage>(
+        &mut self,
+        table: &mut ControlTable,
+        axis_index: usize,
+        mut storage: Option<&mut ST>,
+    ) {
+        self.set_origin(table, axis_index);
+        if let Some(ref mut st) = storage {
+            let _ = st.save_config(table);
+        }
+    }
+
+    /// Executes electrical zero alignment sweep, commits measured calibration to
+    /// ControlTable (and Flash storage if present), and transitions motor to Ready.
+    pub fn align_and_commit<ST: ConfigStorage>(
+        &mut self,
+        table: &mut ControlTable,
+        axis_index: usize,
+        mut storage: Option<&mut ST>,
+    ) -> i32 {
+        if self.sensor.is_none() {
+            return 0;
+        }
+
+        self.config.zero_electric_angle = math::NOT_SET;
+        self.enable();
+
+        let mut exit_flag = self.align_sensor(self.clock);
+        if exit_flag == 0 && self.config.sensor_direction == Direction::UNKNOWN {
+            self.config.sensor_direction = Direction::CW;
+            exit_flag = self.align_sensor(self.clock);
+        }
+
+        if exit_flag == 0 {
+            self.config.motor_status = FOCMotorStatus::CalibFailed;
+            self.disable();
+            return 0;
+        }
+
+        if let Some(s) = self.sensor.as_mut() {
+            s.update(self.clock);
+        }
+        self.config.shaft_angle = self.shaft_angle();
+        self.config.calibrated = true;
+        self.config.motor_status = FOCMotorStatus::Ready;
+
+        self.sync_to_control_table(table, axis_index);
+
+        if let Some(ref mut st) = storage {
+            let _ = st.save_config(table);
+        }
+
+        1
     }
 }
 
@@ -173,10 +263,10 @@ where
     C: Clock,
 {
     fn cfg(&self) -> &MotorConfig<C> {
-        &self.cfg
+        &self.config
     }
     fn cfg_mut(&mut self) -> &mut MotorConfig<C> {
-        &mut self.cfg
+        &mut self.config
     }
     fn sensor(&self) -> Option<&S> {
         self.sensor.as_ref()
@@ -667,5 +757,140 @@ mod tests {
         m.link_driver(d);
         m.init();
         assert!(m.cfg().voltage_limit <= vlim);
+    }
+
+    // -----------------------------------------------------------------
+    // ControlTable hydration, cold boot safety, and ALIGN workflow
+    // -----------------------------------------------------------------
+
+    struct MockStorage {
+        pub saved: bool,
+    }
+    impl MockStorage {
+        fn new() -> Self {
+            Self { saved: false }
+        }
+    }
+    impl ConfigStorage for MockStorage {
+        type Error = ();
+        fn load_config(&mut self, _table: &mut ControlTable) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn save_config(&mut self, _table: &ControlTable) -> Result<(), Self::Error> {
+            self.saved = true;
+            Ok(())
+        }
+        fn factory_reset(&mut self, _table: &mut ControlTable) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_hydration_uncalibrated_boot_disarms_safe() {
+        let clock = MockClock::new();
+        let mut m: Bldc = BLDCMotor::new(7, 0.5, 120.0, 0.001, 0.001, &clock);
+        let mut d = MockBldcDriver::new();
+        d.init().unwrap();
+        m.link_driver(d);
+        let mut s = MockSensor::new(0.0);
+        s.init(&clock);
+        m.link_sensor(s);
+
+        let table = ControlTable::new();
+        m.hydrate_from_control_table(&table, 0);
+
+        assert!(!m.config.calibrated);
+        assert!(m.config.zero_electric_angle.is_nan());
+        assert_eq!(m.config.sensor_direction, Direction::UNKNOWN);
+
+        let res = m.init_foc(&clock);
+        assert_eq!(res, 0);
+        assert_eq!(m.config.motor_status, FOCMotorStatus::DisarmedSafe);
+        assert_eq!(m.config.enabled, 0);
+    }
+
+    #[test]
+    fn test_hydration_calibrated_silent_fast_boot() {
+        let clock = MockClock::new();
+        let mut m: Bldc = BLDCMotor::new(7, 0.5, 120.0, 0.001, 0.001, &clock);
+        let mut d = MockBldcDriver::new();
+        d.init().unwrap();
+        m.link_driver(d);
+        let mut s = MockSensor::new(0.0);
+        s.init(&clock);
+        m.link_sensor(s);
+
+        let mut table = ControlTable::new();
+        table.set_motor_pole_pairs(0, 11);
+        table.set_motor_phase_resistance(0, 1.25);
+        table.set_motor_phase_inductance(0, 0.002);
+        table.set_motor_kv_rating(0, 240.0);
+        table.set_motor_voltage_align(0, 3.5);
+        table.set_motor_homing_offset(0, 0.785);
+        table.set_motor_zero_electric_angle(0, 1.5707);
+        table.set_motor_sensor_direction(0, 1); // CW
+
+        m.hydrate_from_control_table(&table, 0);
+
+        assert!(m.config.calibrated);
+        assert_eq!(m.config.pole_pairs, 11);
+        assert_eq!(m.config.phase_resistance, 1.25);
+        assert_eq!(m.config.KV_rating, 240.0);
+        assert_eq!(m.config.voltage_sensor_align, 3.5);
+        assert!((m.config.homing_offset - 0.785).abs() < 1e-5);
+        assert!((m.config.zero_electric_angle - 1.5707).abs() < 1e-5);
+        assert_eq!(m.config.sensor_direction, Direction::CW);
+
+        let res = m.init_foc(&clock);
+        assert_eq!(res, 1);
+        assert_eq!(m.config.motor_status, FOCMotorStatus::Ready);
+        assert_eq!(m.config.enabled, 1);
+    }
+
+    #[test]
+    fn test_set_origin_and_commit() {
+        let clock = MockClock::new();
+        let mut m: Bldc = BLDCMotor::new(7, 0.5, 120.0, 0.001, 0.001, &clock);
+        let mut d = MockBldcDriver::new();
+        d.init().unwrap();
+        m.link_driver(d);
+        let mut s = MockSensor::new(0.0);
+        s.init(&clock);
+        s.set_angle(1.234);
+        m.link_sensor(s);
+
+        let mut table = ControlTable::new();
+        let mut storage = MockStorage::new();
+
+        m.set_origin_and_commit(&mut table, 0, Some(&mut storage));
+
+        assert!((m.config.homing_offset - 1.234).abs() < 1e-5);
+        assert!((table.motor_homing_offset(0) - 1.234).abs() < 1e-5);
+        assert!((table.homing_offset() - 1.234).abs() < 1e-5);
+        assert!(storage.saved);
+    }
+
+    #[test]
+    fn test_align_and_commit_workflow() {
+        let clock = MockClock::new();
+        let mut m: Bldc = BLDCMotor::new(7, 0.5, 120.0, 0.001, 0.001, &clock);
+        let mut d = MockBldcDriver::new();
+        d.init().unwrap();
+        m.link_driver(d);
+        let mut s = MockSensor::new(0.0);
+        s.init(&clock);
+        s.set_angle(0.5);
+        m.link_sensor(s);
+
+        let mut table = ControlTable::new();
+        let mut storage = MockStorage::new();
+
+        let res = m.align_and_commit(&mut table, 0, Some(&mut storage));
+        assert_eq!(res, 1);
+        assert!(m.config.calibrated);
+        assert_eq!(m.config.motor_status, FOCMotorStatus::Ready);
+        assert!(!table.motor_zero_electric_angle(0).is_nan());
+        assert_ne!(table.motor_sensor_direction(0), 0);
+        assert!(storage.saved);
     }
 }

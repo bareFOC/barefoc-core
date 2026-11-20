@@ -66,6 +66,7 @@ use crate::common::defaults;
 use crate::common::filter::LowPassFilter;
 use crate::common::pid::PIDController;
 use crate::common::time::Clock;
+use crate::control_table::ControlTable;
 use crate::math::{self, _2PI, _RPM_TO_RADS, _SQRT3, NOT_SET};
 use crate::motor::enums::{
     FOCModulationType, FOCMotorStatus, MotionControlType, TorqueControlType,
@@ -197,6 +198,10 @@ pub struct MotorConfig<C: Clock> {
     pub sensor_direction: Direction,
     /// Result of the pole-pair check during `align_sensor`.
     pub pp_check_result: bool,
+    /// Indicates whether the motor has valid calibration (zero electric angle and direction).
+    pub calibrated: bool,
+    /// Mechanical homing position offset (rad).
+    pub homing_offset: f32,
 
     // ---- timing ----
     /// Motion-loop decimation factor (`0` = no decimation).
@@ -289,6 +294,8 @@ impl<C: Clock> MotorConfig<C> {
             zero_electric_angle: NOT_SET,
             sensor_direction: Direction::UNKNOWN,
             pp_check_result: false,
+            calibrated: false,
+            homing_offset: 0.0,
 
             motion_downsample: defaults::DEF_MOTION_DOWNSMAPLE as u32,
             motion_cnt: 0,
@@ -546,6 +553,72 @@ impl<C: Clock> MotorConfig<C> {
             self.current_limit
         }
     }
+
+    /// Hydrate motor parameters and calibration state from a standardized ControlTable.
+    pub fn hydrate_from_control_table(&mut self, table: &ControlTable, axis_index: usize) {
+        if axis_index >= 4 {
+            return;
+        }
+        let pp = table.motor_pole_pairs(axis_index);
+        if pp > 0 {
+            self.pole_pairs = pp as i32;
+        }
+        let r = table.motor_phase_resistance(axis_index);
+        if r > 0.0 {
+            self.phase_resistance = r;
+        }
+        let l = table.motor_phase_inductance(axis_index);
+        if l > 0.0 {
+            self.phase_inductance = l;
+            self.axis_inductance = DQCurrent { d: l, q: l };
+        }
+        let kv = table.motor_kv_rating(axis_index);
+        if kv > 0.0 {
+            self.KV_rating = kv;
+        }
+        let va = table.motor_voltage_align(axis_index);
+        if va > 0.0 {
+            self.voltage_sensor_align = va;
+        }
+        self.homing_offset = table.motor_homing_offset(axis_index);
+        self.sensor_offset = self.homing_offset;
+
+        let zero_angle = table.motor_zero_electric_angle(axis_index);
+        let dir_raw = table.motor_sensor_direction(axis_index);
+        if !zero_angle.is_nan() && zero_angle != 0.0 && dir_raw != 0 {
+            self.zero_electric_angle = zero_angle;
+            self.sensor_direction = match dir_raw {
+                1 => Direction::CW,
+                255 => Direction::CCW,
+                _ => Direction::UNKNOWN,
+            };
+            self.calibrated = self.sensor_direction != Direction::UNKNOWN;
+        } else {
+            self.zero_electric_angle = f32::NAN;
+            self.sensor_direction = Direction::UNKNOWN;
+            self.calibrated = false;
+        }
+    }
+
+    /// Synchronize motor parameters and calibration state back to a standardized ControlTable.
+    pub fn sync_to_control_table(&self, table: &mut ControlTable, axis_index: usize) {
+        if axis_index >= 4 {
+            return;
+        }
+        table.set_motor_pole_pairs(axis_index, self.pole_pairs.max(0) as u16);
+        table.set_motor_phase_resistance(axis_index, self.phase_resistance);
+        table.set_motor_phase_inductance(axis_index, self.phase_inductance);
+        table.set_motor_kv_rating(axis_index, self.KV_rating);
+        table.set_motor_voltage_align(axis_index, self.voltage_sensor_align);
+        table.set_motor_homing_offset(axis_index, self.homing_offset);
+        table.set_motor_zero_electric_angle(axis_index, self.zero_electric_angle);
+        let dir_raw = match self.sensor_direction {
+            Direction::CW => 1,
+            Direction::CCW => 255,
+            Direction::UNKNOWN => 0,
+        };
+        table.set_motor_sensor_direction(axis_index, dir_raw);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -697,47 +770,48 @@ where
 
     /// Initialise the FOC algorithm.
     fn init_foc(&mut self, clock: &C) -> i32 {
-        self.cfg_mut().motor_status = FOCMotorStatus::motor_calibrating;
+        let is_calibrated = self.cfg().calibrated
+            || (!self.cfg().zero_electric_angle.is_nan()
+                && math::isset(self.cfg().zero_electric_angle)
+                && self.cfg().sensor_direction != Direction::UNKNOWN);
 
-        let mut exit_flag: i32 = 1;
-
-        if self.sensor().is_some() {
-            exit_flag *= self.align_sensor(clock);
+        if is_calibrated {
+            // Fast silent boot: skip physical voltage/mechanical sweeps, leave rotor still
             if let Some(sensor) = self.sensor_mut().as_mut() {
                 sensor.update(clock);
             }
             self.cfg_mut().shaft_angle = self.shaft_angle();
-        } else {
-            if self.cfg().controller == MotionControlType::angle_openloop
-                || self.cfg().controller
-                    == MotionControlType::velocity_openloop
-            {
-                exit_flag = 1;
-            } else {
-                exit_flag = 0;
-            }
-        }
 
-        if exit_flag != 0 {
+            let mut exit_flag: i32 = 1;
             if let Some(cs) = self.current_sense() {
                 if !cs.base().initialized {
-                    self.cfg_mut().motor_status =
-                        FOCMotorStatus::motor_calib_failed;
+                    self.cfg_mut().motor_status = FOCMotorStatus::motor_calib_failed;
                     exit_flag = 0;
-                } else {
-                    let r = self.align_current_sense();
-                    exit_flag *= r;
                 }
             }
+
+            if exit_flag != 0 {
+                self.cfg_mut().motor_status = FOCMotorStatus::Ready;
+                self.enable();
+            } else {
+                self.cfg_mut().motor_status = FOCMotorStatus::CalibFailed;
+                self.disable();
+            }
+            return exit_flag;
         }
 
-        if exit_flag != 0 {
-            self.cfg_mut().motor_status = FOCMotorStatus::motor_ready;
-        } else {
-            self.cfg_mut().motor_status = FOCMotorStatus::motor_calib_failed;
-            self.disable();
+        if self.cfg().controller == MotionControlType::angle_openloop
+            || self.cfg().controller == MotionControlType::velocity_openloop
+        {
+            self.cfg_mut().motor_status = FOCMotorStatus::Ready;
+            self.enable();
+            return 1;
         }
-        exit_flag
+
+        // Uncalibrated boot with sensor: safe disarm without energizing PWM outputs
+        self.cfg_mut().motor_status = FOCMotorStatus::DisarmedSafe;
+        self.disable();
+        0
     }
 
     /// FOC hot loop.

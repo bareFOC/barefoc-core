@@ -283,6 +283,21 @@ impl TryFrom<u8> for FOCMotorStatus {
     }
 }
 
+#[allow(non_upper_case_globals)]
+impl FOCMotorStatus {
+    pub const Ready: FOCMotorStatus = FOCMotorStatus::motor_ready;
+    pub const DisarmedSafe: FOCMotorStatus = FOCMotorStatus::motor_uncalibrated;
+    pub const Uninitialized: FOCMotorStatus = FOCMotorStatus::motor_uninitialized;
+    pub const Initializing: FOCMotorStatus = FOCMotorStatus::motor_initializing;
+    pub const Calibrating: FOCMotorStatus = FOCMotorStatus::motor_calibrating;
+    pub const Error: FOCMotorStatus = FOCMotorStatus::motor_error;
+    pub const CalibFailed: FOCMotorStatus = FOCMotorStatus::motor_calib_failed;
+    pub const InitFailed: FOCMotorStatus = FOCMotorStatus::motor_init_failed;
+}
+
+/// Standardized motor status alias.
+pub type MotorStatus = FOCMotorStatus;
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
