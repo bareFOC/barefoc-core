@@ -43,6 +43,9 @@ pub const REQUEST_CANBOOT: u64 = REQUEST_BOOTLOADER;
 /// Source: `docs/handsfree-app-updates.md` section 2 and `bareboot-protocol`.
 pub const REQUEST_START_APP: u64 = 0x7B06_EC45_A9A8_243D;
 
+/// Token written when requesting normal application entry across soft resets ("FISHAPP1").
+pub const REQUEST_APP: u64 = 0x4649_5348_4150_5031;
+
 /// Signature identifying a Katapult/BareBoot-compatible bootloader ("CanBoot!").
 ///
 /// Source: `docs/handsfree-app-updates.md` section 4.1 and `bareboot-protocol`.

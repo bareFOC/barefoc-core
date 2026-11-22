@@ -77,6 +77,23 @@ pub trait HardwareUid {
         let b5 = raw[0];
         [b0, b1, b2, b3, b4, b5]
     }
+
+    /// Derive a deterministic bus node ID (such as an I2C or CAN node address)
+    /// within `[range_start, range_start + count)`.
+    ///
+    /// If `count == 0`, returns `range_start`.
+    fn derive_bus_node_id(&self, range_start: u8, count: u8) -> u8 {
+        if count == 0 {
+            return range_start;
+        }
+        let raw = self.uid_bytes();
+        let len = self.uid_len().min(MAX_UID_BYTES);
+        let hash = crate::math::fasthash::fasthash64(
+            &raw[..len],
+            crate::math::fasthash::KATAPULT_SEED,
+        );
+        range_start + (hash % (count as u64)) as u8
+    }
 }
 
 impl<T: HardwareUid + ?Sized> HardwareUid for &T {
@@ -98,6 +115,10 @@ impl<T: HardwareUid + ?Sized> HardwareUid for &T {
 
     fn i3c_provisional_id(&self, vendor_id: u16, model_id: u16, instance_id: u8) -> [u8; 6] {
         (**self).i3c_provisional_id(vendor_id, model_id, instance_id)
+    }
+
+    fn derive_bus_node_id(&self, range_start: u8, count: u8) -> u8 {
+        (**self).derive_bus_node_id(range_start, count)
     }
 }
 
@@ -289,5 +310,19 @@ mod tests {
         // Verify dispatch via reference
         let r: &dyn HardwareUid = &uid;
         assert_eq!(r.i3c_provisional_id(0x0114, 0x0001, 0x02), [0x02, 0x28, 0x00, 0x01, 0x23, 0x01]);
+    }
+
+    #[test]
+    fn test_derive_bus_node_id() {
+        let uid = Mock12ByteUid;
+        let id = uid.derive_bus_node_id(0x10, 97);
+        assert!((0x10..0x10 + 97).contains(&id));
+
+        // Test degenerate count == 0
+        assert_eq!(uid.derive_bus_node_id(0x20, 0), 0x20);
+
+        // Verify dispatch via reference
+        let r: &dyn HardwareUid = &uid;
+        assert_eq!(r.derive_bus_node_id(0x10, 97), id);
     }
 }
