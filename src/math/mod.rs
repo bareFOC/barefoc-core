@@ -72,6 +72,7 @@
 #![allow(clippy::approx_constant, clippy::excessive_precision)]
 
 pub mod cordic;
+pub mod fasthash;
 
 /// `2 * sqrt(3)` — magnitude coefficient used by the Space-Vector PWM
 /// modulators.

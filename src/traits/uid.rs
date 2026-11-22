@@ -42,6 +42,41 @@ pub trait HardwareUid {
         }
         2 * len
     }
+
+    /// Derive 6-byte Katapult CAN UUID using FastHash64 with Katapult seed `0xA16231A7`.
+    ///
+    /// Returns the lower 6 bytes of the 64-bit hash in little-endian order, matching
+    /// Katapult CAN discovery (`flashtool.py -u <uuid>`).
+    fn katapult_uuid(&self) -> [u8; 6] {
+        let raw = self.uid_bytes();
+        let len = self.uid_len().min(MAX_UID_BYTES);
+        let hash = crate::math::fasthash::fasthash64(
+            &raw[..len],
+            crate::math::fasthash::KATAPULT_SEED,
+        );
+        let le = hash.to_le_bytes();
+        [le[0], le[1], le[2], le[3], le[4], le[5]]
+    }
+
+    /// Derive 48-bit MIPI I3C Provisional ID.
+    ///
+    /// Format according to MIPI I3C Specification v1.0/v1.1 (bits [47:0]):
+    /// - Bits [47:33] (15 bits): MIPI Manufacturer ID (`vendor_id & 0x7FFF`)
+    /// - Bit [32] (1 bit): Provisioned ID Type Selector (0 = Vendor Fixed)
+    /// - Bits [31:16] (16 bits): Part ID / Model ID (`model_id`)
+    /// - Bits [15:12] (4 bits): Instance ID (`instance_id & 0x0F`)
+    /// - Bits [11:0] (12 bits): Lower silicon UID bits (`(raw[1] & 0x0F) << 8 | raw[0]`)
+    fn i3c_provisional_id(&self, vendor_id: u16, model_id: u16, instance_id: u8) -> [u8; 6] {
+        let raw = self.uid_bytes();
+        let b0 = ((vendor_id >> 7) & 0xFF) as u8;
+        // Bit 32 is 0 (vendor fixed).
+        let b1 = ((vendor_id & 0x7F) << 1) as u8;
+        let b2 = (model_id >> 8) as u8;
+        let b3 = (model_id & 0xFF) as u8;
+        let b4 = ((instance_id & 0x0F) << 4) | (raw[1] & 0x0F);
+        let b5 = raw[0];
+        [b0, b1, b2, b3, b4, b5]
+    }
 }
 
 impl<T: HardwareUid + ?Sized> HardwareUid for &T {
@@ -55,6 +90,14 @@ impl<T: HardwareUid + ?Sized> HardwareUid for &T {
 
     fn format_hex(&self, out: &mut [u8; CANONICAL_HEX_LEN]) -> usize {
         (**self).format_hex(out)
+    }
+
+    fn katapult_uuid(&self) -> [u8; 6] {
+        (**self).katapult_uuid()
+    }
+
+    fn i3c_provisional_id(&self, vendor_id: u16, model_id: u16, instance_id: u8) -> [u8; 6] {
+        (**self).i3c_provisional_id(vendor_id, model_id, instance_id)
     }
 }
 
@@ -224,5 +267,27 @@ mod tests {
         let written = r.format_hex(&mut buf);
         assert_eq!(written, 12);
         assert_eq!(&buf[..written], b"0123456789AB");
+    }
+
+    #[test]
+    fn test_katapult_uuid_derivation() {
+        let uid = Mock12ByteUid;
+        let uuid = uid.katapult_uuid();
+        assert_eq!(uuid, [0x5E, 0x54, 0x8D, 0xF1, 0x33, 0x1B]);
+
+        // Verify dispatch via reference
+        let r: &dyn HardwareUid = &uid;
+        assert_eq!(r.katapult_uuid(), [0x5E, 0x54, 0x8D, 0xF1, 0x33, 0x1B]);
+    }
+
+    #[test]
+    fn test_i3c_provisional_id_derivation() {
+        let uid = Mock12ByteUid;
+        let pid = uid.i3c_provisional_id(0x0114, 0x0001, 0x02);
+        assert_eq!(pid, [0x02, 0x28, 0x00, 0x01, 0x23, 0x01]);
+
+        // Verify dispatch via reference
+        let r: &dyn HardwareUid = &uid;
+        assert_eq!(r.i3c_provisional_id(0x0114, 0x0001, 0x02), [0x02, 0x28, 0x00, 0x01, 0x23, 0x01]);
     }
 }

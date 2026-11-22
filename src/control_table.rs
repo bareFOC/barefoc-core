@@ -854,10 +854,15 @@ impl ControlTable {
 
     pub fn node_id(&self) -> u8 {
         let n = self.read_u8(REG_NODE_ID);
-        if n != 0 {
+        if (0x08..=0x77).contains(&n) {
             n
         } else {
-            self.read_u8(REG_BOARD_NODE_ID)
+            let b = self.read_u8(REG_BOARD_NODE_ID);
+            if (0x08..=0x77).contains(&b) {
+                b
+            } else {
+                0x40
+            }
         }
     }
 
