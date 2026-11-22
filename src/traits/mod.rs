@@ -19,6 +19,7 @@ pub mod current_sense;
 pub mod driver;
 pub mod sensor;
 pub mod storage;
+pub mod temperature;
 pub mod uid;
 
 pub use adc::AdcPin;
@@ -29,6 +30,7 @@ pub use current_sense::{CurrentSense, CurrentSenseBase};
 pub use driver::{DriverType, FOCDriver, FocDriverParams, PhaseState};
 pub use sensor::{Direction, Sensor, SensorBase};
 pub use storage::ConfigStorage;
+pub use temperature::TemperatureSensor;
 pub use uid::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
 pub use crate::common::time::Clock;
 
