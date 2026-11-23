@@ -29,6 +29,14 @@ pub trait BootTargetProvider {
 
 /// Disarms motor PWM bridges into high-impedance Coast mode and initiates
 /// the BareBoot / Katapult bootloader hand-off sequence across system reset.
+///
+/// Prior to triggering reset, implementors must:
+/// 1. Disarm all active motor PWM channels into high-impedance Coast mode.
+/// 2. Pull gate driver enable/sleep lines (`DRV_SLEEP`) low.
+/// 3. Write `SoftResetMailbox` (containing active node ID and CRC32) and the
+///    `REQUEST_BOOTLOADER` cookie (`0x5984E3FA6CA1589B`) into uninitialized SRAM.
+/// 4. Flush the CPU data cache (D-Cache) and execute a Data Synchronization Barrier (`dsb()`).
+/// 5. Execute system reset via `SCB::sys_reset()`.
 pub trait BootloaderHandoff {
     /// Perform safety disarm and enter the bootloader. Never returns.
     fn enter_bootloader(&mut self) -> !;
