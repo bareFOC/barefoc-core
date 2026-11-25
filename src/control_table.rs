@@ -158,6 +158,16 @@ pub const KP_VELOCITY: usize = REG_KP_VELOCITY;
 pub const REG_JOINT3_ADDR: usize = 0x50;
 pub const REG_JOINT3_NAME: usize = 0x51;
 
+// Runtime Sensor & Bus Configuration (EEPROM Area, persisted via ConfigStorage)
+/// Sensor communication bus clock frequency in Hz (`u32`, 4 bytes, EEPROM `0x54..0x57`).
+pub const REG_SENSOR_BUS_FREQ_HZ: usize = 0x54;
+/// Sensor measurement range selector (`u8`: `0` = Low, `1` = High, EEPROM `0x58`).
+pub const REG_SENSOR_RANGE: usize = 0x58;
+/// Sensor oversampling / averaging index (`u8`: `0..=5` -> 1x..32x, EEPROM `0x59`).
+pub const REG_SENSOR_AVERAGING: usize = 0x59;
+/// Sensor frame CRC enable flag (`u8`: `0` = disabled, `1` = enabled, EEPROM `0x5A`).
+pub const REG_SENSOR_CRC_ENABLE: usize = 0x5A;
+
 // Linear 4-Axis Motor Bank (0x60..0xDF, 32 bytes per slot)
 pub const MOTOR_BANK_START: usize = 0x60;
 pub const MOTOR_SLOT_SIZE: usize = 32;
@@ -749,6 +759,12 @@ impl ControlTable {
         self.write_f32(REG_CALIBRATION_VOLTAGE, 1.5);
         self.write_u8(REG_CALIBRATION_VALID, 0x00);
         self.write_f32(REG_KP_VELOCITY, 0.5);
+
+        // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5A)
+        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 1_000_000);
+        self.write_u8(REG_SENSOR_RANGE, 1); // Range::High
+        self.write_u8(REG_SENSOR_AVERAGING, 0); // Avg1x
+        self.write_u8(REG_SENSOR_CRC_ENABLE, 0); // CRC disabled
 
         // Linear 4-Axis Motor Bank Defaults (0x60..0xDF)
         for i in 0..4 {
@@ -1771,6 +1787,50 @@ impl ControlTable {
     /// Test one capability bit without allocating.
     pub fn has_capability(&self, bit: u32) -> bool {
         self.hardware_capabilities() & bit != 0
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime Sensor & Bus Configuration (EEPROM Area 0x54..0x5A)
+    // -----------------------------------------------------------------------
+
+    /// Read the configured sensor bus frequency in Hz (`REG_SENSOR_BUS_FREQ_HZ`).
+    pub fn sensor_bus_freq_hz(&self) -> u32 {
+        self.read_u32(REG_SENSOR_BUS_FREQ_HZ)
+    }
+
+    /// Set the configured sensor bus frequency in Hz (`REG_SENSOR_BUS_FREQ_HZ`).
+    pub fn set_sensor_bus_freq_hz(&mut self, hz: u32) {
+        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, hz);
+    }
+
+    /// Read the configured sensor range selector (`0` = Low, `1` = High).
+    pub fn sensor_range(&self) -> u8 {
+        self.read_u8(REG_SENSOR_RANGE)
+    }
+
+    /// Set the configured sensor range selector (`0` = Low, `1` = High).
+    pub fn set_sensor_range(&mut self, range: u8) {
+        self.write_u8(REG_SENSOR_RANGE, range);
+    }
+
+    /// Read the configured sensor averaging index (`0..=5`).
+    pub fn sensor_averaging(&self) -> u8 {
+        self.read_u8(REG_SENSOR_AVERAGING)
+    }
+
+    /// Set the configured sensor averaging index (`0..=5`).
+    pub fn set_sensor_averaging(&mut self, avg: u8) {
+        self.write_u8(REG_SENSOR_AVERAGING, avg);
+    }
+
+    /// Return whether sensor frame CRC verification is enabled.
+    pub fn sensor_crc_enable(&self) -> bool {
+        self.read_u8(REG_SENSOR_CRC_ENABLE) != 0
+    }
+
+    /// Enable or disable sensor frame CRC verification.
+    pub fn set_sensor_crc_enable(&mut self, enable: bool) {
+        self.write_u8(REG_SENSOR_CRC_ENABLE, if enable { 1 } else { 0 });
     }
 
     // -----------------------------------------------------------------------
@@ -3212,5 +3272,28 @@ mod tests {
         // Out-of-range f64 access is a safe zero/no-op.
         table.write_f64(CONTROL_TABLE_SIZE, 1.0);
         assert_eq!(table.read_f64(CONTROL_TABLE_SIZE), 0.0);
+    }
+
+    #[test]
+    fn test_sensor_bus_and_config_eeprom_persistence() {
+        let mut table = ControlTable::new();
+        assert_eq!(table.sensor_bus_freq_hz(), 1_000_000);
+        assert_eq!(table.sensor_range(), 1);
+        assert_eq!(table.sensor_averaging(), 0);
+        assert!(!table.sensor_crc_enable());
+
+        table.set_sensor_bus_freq_hz(400_000);
+        table.set_sensor_range(0);
+        table.set_sensor_averaging(3);
+        table.set_sensor_crc_enable(true);
+
+        let saved_eeprom = *table.eeprom_bytes();
+        let mut restored = ControlTable::new();
+        restored.eeprom_bytes_mut().copy_from_slice(&saved_eeprom);
+
+        assert_eq!(restored.sensor_bus_freq_hz(), 400_000);
+        assert_eq!(restored.sensor_range(), 0);
+        assert_eq!(restored.sensor_averaging(), 3);
+        assert!(restored.sensor_crc_enable());
     }
 }

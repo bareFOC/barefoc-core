@@ -28,7 +28,10 @@ pub use bootloader::BootTargetProvider;
 pub use bootloader::BootloaderHandoff;
 pub use current_sense::{CurrentSense, CurrentSenseBase};
 pub use driver::{DriverType, FOCDriver, FocDriverParams, PhaseState};
-pub use sensor::{Direction, Sensor, SensorBase, SensorStatus};
+pub use sensor::{
+    BusConfigError, Direction, Sensor, SensorBase, SensorBusControl, SensorConfig,
+    SensorConfigError, SensorRuntimeConfig, SensorStatus,
+};
 pub use storage::ConfigStorage;
 pub use temperature::TemperatureSensor;
 pub use uid::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};

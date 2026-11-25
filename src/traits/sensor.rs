@@ -153,6 +153,94 @@ pub enum SensorStatus {
 }
 
 // ---------------------------------------------------------------------------
+// Runtime sensor & bus configuration traits
+// ---------------------------------------------------------------------------
+
+/// Errors returned when reconfiguring or recovering a sensor communication bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusConfigError {
+    /// Requested frequency is outside the supported hardware range.
+    UnsupportedFrequency,
+    /// Bus peripheral is busy or locked and could not be reconfigured.
+    BusBusy,
+    /// Hardware recovery failed to clear a stuck bus condition.
+    RecoveryFailed,
+    /// Underlying peripheral or HAL error.
+    HardwareFault,
+}
+
+/// Hardware-agnostic runtime control over a sensor communication bus (e.g., I2C, SPI).
+///
+/// Implementations live in platform HAL crates (such as `barefoc-stm32`) so
+/// applications can tune bus speed or recover from stuck bus conditions without
+/// tearing down or re-constructing the peripheral.
+pub trait SensorBusControl {
+    /// Return the currently configured bus clock frequency in Hz.
+    fn bus_frequency_hz(&self) -> u32;
+
+    /// Reconfigure the bus clock frequency in Hz without dropping the peripheral.
+    /// Returns the actual achieved frequency in Hz on success.
+    fn set_bus_frequency_hz(&mut self, hz: u32) -> Result<u32, BusConfigError>;
+
+    /// Attempt to recover a stuck or faulted bus (e.g., clearing BUSY/BERR/ARLO).
+    fn recover_bus(&mut self) -> Result<(), BusConfigError>;
+}
+
+/// Portable runtime sensor configuration parameters.
+///
+/// Mirrors the common subset of runtime-tunable settings across magnetic
+/// position sensors (such as TMAG5273 and MT6701) without exposing
+/// driver-specific register encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorConfig {
+    /// Measurement range selector (`0` = Low, `1` = High).
+    pub range: u8,
+    /// Driver-specific oversampling / averaging index (`0..=5` -> 1x..32x on TMAG5273).
+    pub averaging: u8,
+    /// Power vs. noise operating mode (`0` = LowNoise, `1` = LowPower).
+    pub power_mode: u8,
+    /// Enable frame CRC / parity verification when supported by the sensor.
+    pub crc_enabled: bool,
+    /// Enable input glitch filter when supported by the sensor.
+    pub glitch_filter: bool,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        Self {
+            range: 1,
+            averaging: 0,
+            power_mode: 0,
+            crc_enabled: false,
+            glitch_filter: false,
+        }
+    }
+}
+
+/// Errors returned when applying a [`SensorConfig`] at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorConfigError {
+    /// One or more fields in [`SensorConfig`] are invalid or unsupported by this sensor.
+    InvalidParameter,
+    /// Communication with the sensor failed during reconfiguration.
+    BusError,
+    /// Sensor does not support runtime reconfiguration.
+    Unsupported,
+}
+
+/// Runtime reconfiguration interface for position sensors.
+///
+/// Allows updating sensitivity range, oversampling/averaging, power mode,
+/// glitch filter, and CRC settings in-place without recreating the bus peripheral.
+pub trait SensorRuntimeConfig {
+    /// Return the currently active sensor configuration.
+    fn sensor_config(&self) -> SensorConfig;
+
+    /// Apply a new sensor configuration in-place without dropping the bus.
+    fn apply_sensor_config(&mut self, cfg: SensorConfig) -> Result<(), SensorConfigError>;
+}
+
+// ---------------------------------------------------------------------------
 // SensorBase — protected state
 // ---------------------------------------------------------------------------
 
