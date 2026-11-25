@@ -528,6 +528,14 @@ pub mod error_flags {
     pub const OVERHEAT_MOTOR: u16 = 1 << 9;
     /// Microcontroller silicon exceeded its thermal limit.
     pub const OVERHEAT_MCU: u16 = 1 << 10;
+    /// Motor stalled (position unchanged while drive effort sustained).
+    pub const STALL: u16 = 1 << 11;
+    /// Position sensor disconnected, CRC-failing, or magnetic field faulted.
+    pub const SENSOR_FAULT: u16 = 1 << 12;
+    /// Host communication watchdog expired.
+    pub const COMM_TIMEOUT: u16 = 1 << 13;
+    /// Stepper following-error desync exceeded threshold.
+    pub const DESYNC: u16 = 1 << 14;
 }
 
 /// Read-only capability bitmask published at [`REG_HARDWARE_CAPABILITIES`] (`0x1F8`).
@@ -1582,12 +1590,14 @@ impl ControlTable {
         let max_v = self.max_bus_voltage();
         if min_v > 0.0 && bus_voltage < min_v {
             self.set_error_flag(error_flags::UNDERVOLTAGE);
+            self.set_torque_enable(false); // Disarm bridge into Coast mode
         } else {
             self.clear_error_flag(error_flags::UNDERVOLTAGE);
         }
 
         if max_v > 0.0 && bus_voltage > max_v {
             self.set_error_flag(error_flags::OVERVOLTAGE);
+            self.set_torque_enable(false); // Disarm bridge into Coast mode
         } else {
             self.clear_error_flag(error_flags::OVERVOLTAGE);
         }

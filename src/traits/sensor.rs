@@ -135,6 +135,23 @@ pub enum Pullup {
     USE_EXTERN = 0x01,
 }
 
+/// Health / diagnostic status reported by a position sensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SensorStatus {
+    /// Sensor is healthy and returning fresh samples.
+    #[default]
+    Ok = 0,
+    /// Communication bus NACK, timeout, or peripheral disconnected.
+    Disconnected = 1,
+    /// Frame CRC / parity check failed.
+    CrcError = 2,
+    /// Magnetic field out of range (too weak / too strong / loss of magnet).
+    MagFieldFault = 3,
+    /// Consecutive samples frozen despite commanded motion or stale timestamp.
+    FrozenSample = 4,
+}
+
 // ---------------------------------------------------------------------------
 // SensorBase — protected state
 // ---------------------------------------------------------------------------
@@ -300,6 +317,15 @@ pub trait Sensor<C: Clock> {
     /// `update()` default method treats it as "skip this
     /// sample" and leaves the state untouched.
     fn get_sensor_angle(&self) -> f32;
+
+    /// Return the current sensor health status.
+    ///
+    /// Defaults to [`SensorStatus::Ok`] so existing sensors and mocks
+    /// compile without changes. Hardware sensor drivers override this to
+    /// surface bus disconnects, CRC failures, or magnetic field faults.
+    fn status(&self) -> SensorStatus {
+        SensorStatus::Ok
+    }
 
     /// Initialise the sensor: take two samples and record the
     /// resulting angles and timestamps in [`SensorBase`].

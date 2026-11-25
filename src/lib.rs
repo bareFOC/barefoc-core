@@ -39,6 +39,9 @@ pub mod traits;
 pub mod control_table;
 pub use control_table::ControlTable;
 
+pub mod safety;
+pub use safety::{SafetyConfig, SafetyInput, SafetyOutput, SafetySupervisor};
+
 pub mod macros;
 pub use macros::UnifiedTransportBridge;
 
