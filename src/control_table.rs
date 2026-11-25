@@ -32,7 +32,7 @@
 //! | 0x80..0x9F | Motor1Bank | 32B | RW | Motor 1 electrical & calibration parameters |
 //! | 0xA0..0xBF | Motor2Bank | 32B | RW | Motor 2 electrical & calibration parameters |
 //! | 0xC0..0xDF | Motor3Bank | 32B | RW | Motor 3 electrical & calibration parameters |
-//! | 0xE0 | OperatingMode | u8 | RW | Motion control mode (0..7) |
+//! | 0xE0 | *(reserved)* | u8 | – | Reserved (legacy OperatingMode moved to 0x12D) |
 //! | 0xE1 | SecondaryId | u8 | RW | Secondary / group ID |
 //! | 0xE2 | TopologyPreset | u8 | RW | Multi-motor kinematics preset (0..3, 0xFF) |
 //! | 0xE3 | CouplingMask | u8 | RW | Kinematics coupling bitmask |
@@ -51,13 +51,15 @@
 //! | 0x114 | PosDGain | f32 | RW | Position PID derivative gain Kd |
 //! | 0x118 | VelPGain | f32 | RW | Velocity PID proportional gain Kp |
 //! | 0x11C | VelIGain | f32 | RW | Velocity PID integral gain Ki |
-//! | 0x120 | TorqueEnable | u8 | RW | Motor bridge drive enable (0=Coast, 1=Enable) |
-//! | 0x121 | Led | u8 | RW | Status LED output |
-//! | 0x122 | StatusReturnLevel | u8 | RW | Comms response verbosity |
-//! | 0x123 | RebootCommand | u8 | RW | Software reboot trigger (0xF0 = Katapult bootloader) |
-//! | 0x124 | SaveConfigCommand | u8 | RW | Flash persistence trigger (0x55 = Save, 0xAA = Factory) |
-//! | 0x128 | ProfileVelocity | f32 | RW | Trapezoidal trajectory maximum velocity (rad/s) |
-//! | 0x12C | ProfileAcceleration | f32 | RW | Trapezoidal trajectory acceleration (rad/s^2) |
+//! | 0x120 | Led | u8 | RW | Status LED output |
+//! | 0x121 | StatusReturnLevel | u8 | RW | Comms response verbosity |
+//! | 0x122 | RebootCommand | u8 | RW | Software reboot trigger (0xF0 = Katapult bootloader) |
+//! | 0x123 | SaveConfigCommand | u8 | RW | Flash persistence trigger (0x55 = Save, 0xAA = Factory) |
+//! | 0x124 | ProfileVelocity | f32 | RW | Trapezoidal trajectory maximum velocity (rad/s) |
+//! | 0x128 | ProfileAcceleration | f32 | RW | Trapezoidal trajectory acceleration (rad/s^2) |
+//! | 0x12C | TorqueEnable | u8 | RW | Motor bridge drive enable (0=Coast, 1=Enable) |
+//! | 0x12D | OperatingMode | u8 | RW | Motion control mode (0..7) |
+//! | 0x12E..0x12F | *(reserved)* | 2B | – | Command header alignment padding |
 //! | 0x130 | GoalPosition | f32 | RW | Target position setpoint (rad) |
 //! | 0x134 | GoalVelocity | f32 | RW | Target velocity setpoint (rad/s) |
 //! | 0x138 | GoalCurrent | f32 | RW | Target current / torque setpoint (A) |
@@ -212,7 +214,7 @@ pub const REG_MOTORx_CURRENT_OFFSET_A: usize = 0x1C;
 pub const REG_MOTORx_CURRENT_OFFSET_B: usize = 0x20;
 
 // Volatile RAM area (0xE0..0x180)
-pub const REG_OPERATING_MODE: usize = 0xE0;
+// 0xE0: reserved (OperatingMode moved to 0x12D for contiguous command block)
 pub const REG_SECONDARY_ID: usize = 0xE1;
 pub const REG_TOPOLOGY_PRESET: usize = 0xE2;
 pub const REG_COUPLING_MASK: usize = 0xE3;
@@ -236,13 +238,15 @@ pub const REG_CURRENT_P_GAIN: usize = 0x11C;
 pub const REG_CURRENT_I_GAIN: usize = 0x11C;
 pub const REG_CURRENT_D_GAIN: usize = 0x11C;
 
-pub const REG_TORQUE_ENABLE: usize = 0x120;
-pub const REG_LED: usize = 0x121;
-pub const REG_STATUS_RETURN_LEVEL: usize = 0x122;
-pub const REG_REBOOT_CMD: usize = 0x123;
-pub const REG_SAVE_CONFIG_CMD: usize = 0x124;
-pub const REG_PROFILE_VELOCITY: usize = 0x128;
-pub const REG_PROFILE_ACCELERATION: usize = 0x12C;
+pub const REG_LED: usize = 0x120;
+pub const REG_STATUS_RETURN_LEVEL: usize = 0x121;
+pub const REG_REBOOT_CMD: usize = 0x122;
+pub const REG_SAVE_CONFIG_CMD: usize = 0x123;
+pub const REG_PROFILE_VELOCITY: usize = 0x124;
+pub const REG_PROFILE_ACCELERATION: usize = 0x128;
+pub const REG_TORQUE_ENABLE: usize = 0x12C;
+pub const REG_OPERATING_MODE: usize = 0x12D;
+// 0x12E..0x12F: reserved 2-byte command header padding
 pub const REG_GOAL_POSITION: usize = 0x130;
 pub const REG_GOAL_VELOCITY: usize = 0x134;
 pub const REG_GOAL_CURRENT: usize = 0x138;
@@ -379,13 +383,13 @@ pub const CMD_BOOTLOADER_REBOOT: u8 = 0x01;
 /// Value written to `REG_CMD_RUN_CALIBRATION` (0x0C) to initiate guided runtime calibration.
 pub const CMD_RUN_CALIBRATION: u8 = 0x01;
 
-/// Trigger value written to `RebootCommand` (0x63/0x123) to request BareBoot Katapult bootloader.
+/// Trigger value written to `RebootCommand` (0x122) to request BareBoot Katapult bootloader.
 pub const CMD_REBOOT_BOOTLOADER: u8 = 0xF0;
 
-/// Trigger value written to `SaveConfigCommand` (0x64/0x124) to commit EEPROM area to Flash.
+/// Trigger value written to `SaveConfigCommand` (0x123) to commit EEPROM area to Flash.
 pub const CMD_SAVE_CONFIG: u8 = 0x55;
 
-/// Trigger value written to `SaveConfigCommand` (0x64/0x124) to restore hardcoded factory defaults.
+/// Trigger value written to `SaveConfigCommand` (0x123) to restore hardcoded factory defaults.
 pub const CMD_FACTORY_RESET: u8 = 0xAA;
 
 /// Write the cross-reset SRAM mailbox cookie (`0x5984E3FA6CA1589B`) to the specified address.
@@ -1290,7 +1294,7 @@ impl ControlTable {
         self.write_u8(REG_BOARD_NODE_ID, id);
     }
 
-    /// Check if a bootloader reboot command was written (`0x01` to offset `0x0B` or `0xF0` to `0x123`).
+    /// Check if a bootloader reboot command was written (`0x01` to offset `0x0B` or `0xF0` to `0x122`).
     pub fn is_reboot_bootloader_requested(&self) -> bool {
         self.read_u8(REG_CMD_REBOOT_BOOTLOADER) == CMD_BOOTLOADER_REBOOT
             || self.read_u8(REG_REBOOT_CMD) == CMD_REBOOT_BOOTLOADER
@@ -2935,7 +2939,18 @@ mod tests {
         assert_eq!(REG_HARDWARE_UID, 0x04);
         assert_eq!(REG_BOARD_NODE_ID, 0x10);
         assert_eq!(REG_BOARD_NAME, 0x11);
-        assert_eq!(REG_TORQUE_ENABLE, 0x120);
+        assert_eq!(REG_LED, 0x120);
+        assert_eq!(REG_STATUS_RETURN_LEVEL, 0x121);
+        assert_eq!(REG_REBOOT_CMD, 0x122);
+        assert_eq!(REG_SAVE_CONFIG_CMD, 0x123);
+        assert_eq!(REG_PROFILE_VELOCITY, 0x124);
+        assert_eq!(REG_PROFILE_ACCELERATION, 0x128);
+        assert_eq!(REG_TORQUE_ENABLE, 0x12C);
+        assert_eq!(REG_OPERATING_MODE, 0x12D);
+        assert_eq!(REG_GOAL_POSITION, 0x130);
+        assert_eq!(REG_GOAL_VELOCITY, 0x134);
+        assert_eq!(REG_GOAL_CURRENT, 0x138);
+        assert_eq!(REG_GOAL_VOLTAGE, 0x13C);
         assert_eq!(REG_HARDWARE_ERROR_STATUS, 0x140);
         assert_eq!(REG_PRESENT_TEMPERATURE, 0x142);
         assert_eq!(REG_PRESENT_POSITION, 0x144);
