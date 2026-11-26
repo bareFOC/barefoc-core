@@ -54,6 +54,12 @@ pub struct SafetyConfig {
     pub desync_limit_rad: f32,
     /// Host communication watchdog timeout (ms). Disabled when `0`.
     pub comm_timeout_ms: u32,
+    /// Maximum single-tick sensor angle jump while enabled in closed-loop (rad). Disabled when `<= 0.0`.
+    pub max_angle_jump_rad: f32,
+    /// Maximum `|target - angle|` step allowed on `enabled: false -> true` edge in `angle` mode (rad). Disabled when `<= 0.0`.
+    pub max_enable_step_rad: f32,
+    /// Sustained wrong-direction motion timeout in `angle` mode (ms). Disabled when `0`.
+    pub runaway_timeout_ms: u32,
 }
 
 impl Default for SafetyConfig {
@@ -78,6 +84,9 @@ impl Default for SafetyConfig {
             delta_pos_eps: 0.02,
             desync_limit_rad: 0.0,
             comm_timeout_ms: 0,
+            max_angle_jump_rad: 1.5,
+            max_enable_step_rad: 0.0,
+            runaway_timeout_ms: 0,
         }
     }
 }
@@ -198,6 +207,12 @@ pub struct SafetySupervisor {
     grace_remaining_us: u32,
     stall_elapsed_us: u32,
     anchor_angle: f32,
+    prev_angle: f32,
+    has_prev_angle: bool,
+    runaway_elapsed_us: u32,
+    runaway_ref_err: f32,
+    prev_runaway_err: f32,
+    has_runaway_ref: bool,
 }
 
 impl SafetySupervisor {
@@ -212,6 +227,12 @@ impl SafetySupervisor {
             grace_remaining_us: 0,
             stall_elapsed_us: 0,
             anchor_angle: 0.0,
+            prev_angle: 0.0,
+            has_prev_angle: false,
+            runaway_elapsed_us: 0,
+            runaway_ref_err: 0.0,
+            prev_runaway_err: 0.0,
+            has_runaway_ref: false,
         }
     }
 
@@ -251,6 +272,11 @@ impl SafetySupervisor {
         self.i2t_energy = 0.0;
         self.stall_elapsed_us = 0;
         self.grace_remaining_us = 0;
+        self.has_prev_angle = false;
+        self.runaway_elapsed_us = 0;
+        self.runaway_ref_err = 0.0;
+        self.prev_runaway_err = 0.0;
+        self.has_runaway_ref = false;
     }
 
     /// Evaluate one control tick in `O(1)` time.
@@ -375,7 +401,44 @@ impl SafetySupervisor {
             self.latched_faults |= error_flags::COMM_TIMEOUT;
         }
 
-        // 10. Kinematic stall detector with startup / reversal breakaway grace
+        // 10. Enable-edge target step guard in position mode
+        let rising_enable = !self.was_enabled && input.enabled;
+        if rising_enable
+            && self.config.max_enable_step_rad > 0.0
+            && matches!(
+                input.control_mode,
+                MotionControlType::angle | MotionControlType::angle_nocascade
+            )
+        {
+            if !clamped_target.is_finite()
+                || !input.angle.is_finite()
+                || libm::fabsf(clamped_target - input.angle) > self.config.max_enable_step_rad
+            {
+                self.latched_faults |= error_flags::DESYNC;
+            }
+        }
+
+        // 11. Single-tick sensor angle jump guard in closed-loop modes
+        if input.enabled && is_closed_loop && self.config.max_angle_jump_rad > 0.0 {
+            if !input.angle.is_finite() {
+                self.latched_faults |= error_flags::SENSOR_FAULT;
+            } else {
+                if self.has_prev_angle
+                    && libm::fabsf(input.angle - self.prev_angle) > self.config.max_angle_jump_rad
+                {
+                    self.latched_faults |= error_flags::SENSOR_FAULT;
+                }
+                self.prev_angle = input.angle;
+                self.has_prev_angle = true;
+            }
+        } else if !input.enabled {
+            self.has_prev_angle = false;
+        }
+
+        // 12. Wrong-direction / runaway guard in angle mode
+        self.evaluate_runaway(input, clamped_target);
+
+        // 13. Kinematic stall detector with startup / reversal breakaway grace
         self.evaluate_stall(input);
 
         let fault_flags = self.latched_faults | tick_flags;
@@ -386,6 +449,56 @@ impl SafetySupervisor {
             effective_voltage_limit,
             disarm,
             fault_flags,
+        }
+    }
+
+    fn evaluate_runaway(&mut self, input: &SafetyInput, clamped_target: f32) {
+        if !input.enabled
+            || self.config.runaway_timeout_ms == 0
+            || !matches!(
+                input.control_mode,
+                MotionControlType::angle | MotionControlType::angle_nocascade
+            )
+        {
+            self.runaway_elapsed_us = 0;
+            self.runaway_ref_err = 0.0;
+            self.prev_runaway_err = 0.0;
+            self.has_runaway_ref = false;
+            return;
+        }
+
+        let err = libm::fabsf(clamped_target - input.angle);
+        let drive_active = libm::fabsf(input.applied_voltage) >= self.config.v_stall_min;
+        if !drive_active || !err.is_finite() {
+            self.runaway_elapsed_us = 0;
+            self.runaway_ref_err = 0.0;
+            self.prev_runaway_err = 0.0;
+            self.has_runaway_ref = false;
+            return;
+        }
+
+        if !self.has_runaway_ref {
+            self.runaway_ref_err = err;
+            self.prev_runaway_err = err;
+            self.has_runaway_ref = true;
+            self.runaway_elapsed_us = 0;
+            return;
+        }
+
+        if err < self.prev_runaway_err {
+            // Error is shrinking (motor converging toward target) -> reset window.
+            self.runaway_ref_err = err;
+            self.prev_runaway_err = err;
+            self.runaway_elapsed_us = 0;
+        } else {
+            self.prev_runaway_err = err;
+            if err > self.runaway_ref_err + self.config.delta_pos_eps {
+                self.runaway_elapsed_us = self.runaway_elapsed_us.saturating_add(input.dt_us);
+                let limit_us = self.config.runaway_timeout_ms.saturating_mul(1000);
+                if self.runaway_elapsed_us >= limit_us {
+                    self.latched_faults |= error_flags::DESYNC;
+                }
+            }
         }
     }
 
@@ -666,5 +779,95 @@ mod tests {
             out.fault_flags & (error_flags::OVERHEAT | error_flags::OVERHEAT_MOTOR),
             0
         );
+    }
+
+    #[test]
+    fn test_enable_step_guard_disarms_on_excessive_target_or_nan() {
+        let mut cfg = SafetyConfig::default();
+        cfg.max_enable_step_rad = 0.5;
+        let mut sup = SafetySupervisor::new(cfg);
+
+        // Disabled -> Enabled with small step: allowed
+        let mut inp = base_input();
+        inp.enabled = false;
+        inp.angle = 1.0;
+        inp.target = 1.2;
+        assert!(!sup.evaluate(&inp).disarm);
+
+        inp.enabled = true;
+        assert!(!sup.evaluate(&inp).disarm);
+
+        // Disable, then re-enable with excessive step -> disarms
+        inp.enabled = false;
+        assert!(!sup.evaluate(&inp).disarm);
+        inp.enabled = true;
+        inp.target = 2.5;
+        let out = sup.evaluate(&inp);
+        assert!(out.disarm);
+        assert_ne!(out.fault_flags & error_flags::DESYNC, 0);
+
+        // Non-finite target on enable edge -> disarms
+        sup.clear_faults();
+        inp.enabled = false;
+        assert!(!sup.evaluate(&inp).disarm);
+        inp.enabled = true;
+        inp.target = f32::NAN;
+        let out = sup.evaluate(&inp);
+        assert!(out.disarm);
+    }
+
+    #[test]
+    fn test_angle_jump_guard_disarms_with_sensor_fault() {
+        let mut cfg = SafetyConfig::default();
+        cfg.max_angle_jump_rad = 1.0;
+        let mut sup = SafetySupervisor::new(cfg);
+
+        let mut inp = base_input();
+        inp.angle = 0.2;
+        assert!(!sup.evaluate(&inp).disarm);
+
+        inp.angle = 0.5;
+        assert!(!sup.evaluate(&inp).disarm);
+
+        // Sudden 2.0 rad jump in 1 ms -> SENSOR_FAULT
+        inp.angle = 2.5;
+        let out = sup.evaluate(&inp);
+        assert!(out.disarm);
+        assert_ne!(out.fault_flags & error_flags::SENSOR_FAULT, 0);
+    }
+
+    #[test]
+    fn test_runaway_guard_disarms_on_sustained_wrong_direction_motion() {
+        let mut cfg = SafetyConfig::default();
+        cfg.stall_timeout_ms = 0; // isolate runaway guard
+        cfg.runaway_timeout_ms = 50;
+        cfg.v_stall_min = 1.0;
+        cfg.delta_pos_eps = 0.02;
+        let mut sup = SafetySupervisor::new(cfg);
+
+        let mut inp = base_input();
+        inp.control_mode = MotionControlType::angle;
+        inp.target = 0.5;
+        inp.angle = 0.0;
+        inp.applied_voltage = 3.0;
+
+        // Converging motion does not trip
+        for step in 0..80 {
+            inp.angle = (step as f32) * 0.005;
+            assert!(!sup.evaluate(&inp).disarm);
+        }
+
+        // Now reverse direction: angle moves away from target 0.5
+        let start_angle = inp.angle;
+        let mut tripped = false;
+        for step in 1..100 {
+            inp.angle = start_angle - (step as f32) * 0.01;
+            let out = sup.evaluate(&inp);
+            if out.disarm {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped);
     }
 }

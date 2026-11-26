@@ -463,7 +463,8 @@ pub trait Sensor<C: Clock> {
     /// ([`Sensor.cpp`](source/Arduino-FOC/src/common/base_classes/Sensor.cpp)
     /// lines 7–16):
     ///
-    /// 1. Read `get_sensor_angle()`. If the result is negative,
+    /// 1. Read `get_sensor_angle()`. If the result is non-finite,
+    ///    outside `[0, 2π)`, or `self.status() != SensorStatus::Ok`,
     ///    treat it as an error and return without touching state.
     /// 2. Stamp `angle_prev_ts` from the clock.
     /// 3. Compute `d_angle = val - angle_prev`.
@@ -473,7 +474,10 @@ pub trait Sensor<C: Clock> {
     /// 5. Store `val` in `angle_prev`.
     fn update(&mut self, clock: &C) {
         let val = self.get_sensor_angle();
-        if val < 0.0 {
+        if !val.is_finite() || val < 0.0 || val >= crate::math::_2PI {
+            return;
+        }
+        if self.status() != SensorStatus::Ok {
             return;
         }
         let now = clock.now_us();
@@ -616,7 +620,7 @@ pub trait Sensor<C: Clock> {
 /// pass through the production clock.
 #[cfg(test)]
 pub(crate) mod mock {
-    use super::{Sensor, SensorBase};
+    use super::{Sensor, SensorBase, SensorStatus};
     use core::cell::Cell;
 
     /// Mock sensor with a settable angle, in radians in
@@ -625,6 +629,7 @@ pub(crate) mod mock {
     pub struct MockSensor {
         base: SensorBase,
         angle: Cell<f32>,
+        status: Cell<SensorStatus>,
     }
 
     impl MockSensor {
@@ -633,6 +638,7 @@ pub(crate) mod mock {
             Self {
                 base: SensorBase::new(),
                 angle: Cell::new(angle),
+                status: Cell::new(SensorStatus::Ok),
             }
         }
 
@@ -641,6 +647,11 @@ pub(crate) mod mock {
         /// invocations to simulate shaft motion.
         pub fn set_angle(&self, a: f32) {
             self.angle.set(a);
+        }
+
+        /// Set the status that the next `status()` call will return.
+        pub fn set_status(&self, s: SensorStatus) {
+            self.status.set(s);
         }
 
         /// Get the currently-staged angle (does not consume it).
@@ -675,6 +686,9 @@ pub(crate) mod mock {
         }
         fn get_sensor_angle(&self) -> f32 {
             self.angle.get()
+        }
+        fn status(&self) -> SensorStatus {
+            self.status.get()
         }
     }
 }
@@ -750,6 +764,54 @@ mod tests {
         s.update(&clock);
         assert_eq!(s.state().angle_prev, 1.0);
         assert_eq!(s.state().angle_prev_ts, ts_before);
+    }
+
+    #[test]
+    fn update_skips_on_non_finite_out_of_range_and_fault_status() {
+        use super::SensorStatus;
+
+        let clock = MockClock::new();
+        let mut s = MockSensor::new(0.0);
+        s.set_angle(1.25);
+        s.update(&clock);
+        let ts_before = s.state().angle_prev_ts;
+        let rot_before = s.state().full_rotations;
+
+        // NaN
+        s.set_angle(f32::NAN);
+        s.update(&clock);
+        assert_eq!(s.state().angle_prev, 1.25);
+        assert_eq!(s.state().full_rotations, rot_before);
+        assert_eq!(s.state().angle_prev_ts, ts_before);
+
+        // +inf / -inf
+        s.set_angle(f32::INFINITY);
+        s.update(&clock);
+        s.set_angle(f32::NEG_INFINITY);
+        s.update(&clock);
+        assert_eq!(s.state().angle_prev, 1.25);
+        assert_eq!(s.state().full_rotations, rot_before);
+
+        // >= 2π
+        s.set_angle(crate::math::_2PI);
+        s.update(&clock);
+        s.set_angle(crate::math::_2PI + 0.5);
+        s.update(&clock);
+        assert_eq!(s.state().angle_prev, 1.25);
+        assert_eq!(s.state().full_rotations, rot_before);
+
+        // Faulted status with otherwise valid angle
+        s.set_angle(5.9);
+        s.set_status(SensorStatus::Disconnected);
+        s.update(&clock);
+        assert_eq!(s.state().angle_prev, 1.25);
+        assert_eq!(s.state().full_rotations, rot_before);
+        assert_eq!(s.state().angle_prev_ts, ts_before);
+
+        s.set_status(SensorStatus::CrcError);
+        s.update(&clock);
+        assert_eq!(s.state().angle_prev, 1.25);
+        assert_eq!(s.state().full_rotations, rot_before);
     }
 
     // -----------------------------------------------------------------
