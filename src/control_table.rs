@@ -169,6 +169,15 @@ pub const REG_SENSOR_RANGE: usize = 0x58;
 pub const REG_SENSOR_AVERAGING: usize = 0x59;
 /// Sensor frame CRC enable flag (`u8`: `0` = disabled, `1` = enabled, EEPROM `0x5A`).
 pub const REG_SENSOR_CRC_ENABLE: usize = 0x5A;
+/// PWM switching frequency in Hz (`u32`, 4 bytes, EEPROM `0x5C..0x5F`, default `24000`).
+pub const REG_PWM_FREQUENCY_HZ: usize = 0x5C;
+
+/// Default PWM switching frequency in Hz (`24000`).
+pub const DEFAULT_PWM_FREQUENCY_HZ: u32 = 24_000;
+/// Minimum allowed runtime PWM switching frequency in Hz (`10000`).
+pub const MIN_PWM_FREQUENCY_HZ: u32 = 10_000;
+/// Maximum allowed runtime PWM switching frequency in Hz (`100000`).
+pub const MAX_PWM_FREQUENCY_HZ: u32 = 100_000;
 
 // Linear 4-Axis Motor Bank (0x60..0xDF, 32 bytes per slot)
 pub const MOTOR_BANK_START: usize = 0x60;
@@ -764,11 +773,12 @@ impl ControlTable {
         self.write_u8(REG_CALIBRATION_VALID, 0x00);
         self.write_f32(REG_KP_VELOCITY, 0.5);
 
-        // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5A)
+        // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5F)
         self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 1_000_000);
         self.write_u8(REG_SENSOR_RANGE, 1); // Range::High
         self.write_u8(REG_SENSOR_AVERAGING, 0); // Avg1x
         self.write_u8(REG_SENSOR_CRC_ENABLE, 0); // CRC disabled
+        self.write_u32(REG_PWM_FREQUENCY_HZ, DEFAULT_PWM_FREQUENCY_HZ);
 
         // Linear 4-Axis Motor Bank Defaults (0x60..0xDF)
         for i in 0..4 {
@@ -1805,6 +1815,32 @@ impl ControlTable {
     /// Set the configured sensor bus frequency in Hz (`REG_SENSOR_BUS_FREQ_HZ`).
     pub fn set_sensor_bus_freq_hz(&mut self, hz: u32) {
         self.write_u32(REG_SENSOR_BUS_FREQ_HZ, hz);
+    }
+
+    /// Read the configured PWM switching frequency in Hz (`REG_PWM_FREQUENCY_HZ`).
+    ///
+    /// Returns [`DEFAULT_PWM_FREQUENCY_HZ`] if uninitialized (`0`), clamped to
+    /// [`MIN_PWM_FREQUENCY_HZ`]..=[`MAX_PWM_FREQUENCY_HZ`].
+    pub fn pwm_frequency_hz(&self) -> u32 {
+        let raw = self.read_u32(REG_PWM_FREQUENCY_HZ);
+        if raw == 0 {
+            DEFAULT_PWM_FREQUENCY_HZ
+        } else {
+            raw.clamp(MIN_PWM_FREQUENCY_HZ, MAX_PWM_FREQUENCY_HZ)
+        }
+    }
+
+    /// Set the configured PWM switching frequency in Hz (`REG_PWM_FREQUENCY_HZ`).
+    ///
+    /// Only permitted while disarmed (`REG_TORQUE_ENABLE == 0`). Returns `true`
+    /// if updated, or `false` if rejected because torque is enabled.
+    pub fn set_pwm_frequency_hz(&mut self, hz: u32) -> bool {
+        if self.read_u8(REG_TORQUE_ENABLE) != 0 {
+            return false;
+        }
+        let clamped = hz.clamp(MIN_PWM_FREQUENCY_HZ, MAX_PWM_FREQUENCY_HZ);
+        self.write_u32(REG_PWM_FREQUENCY_HZ, clamped);
+        true
     }
 
     /// Read the configured sensor range selector (`0` = Low, `1` = High).
