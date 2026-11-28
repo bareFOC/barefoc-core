@@ -3,7 +3,7 @@ name = "barefoc"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/bareFOC/bareFOC"
+repository = "https://github.com/bareFOC/barefoc-core"
 rust-version = "1.75"
 description = "Pure-Rust, no_std port of the Arduino SimpleFOC (Field Oriented Control) library for embedded-hal v1.0 targets."
 
