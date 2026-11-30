@@ -8,6 +8,7 @@ rust-version = "1.75"
 description = "Pure-Rust, no_std port of the Arduino SimpleFOC (Field Oriented Control) library for embedded-hal v1.0 targets."
 
 [dependencies]
+barefoc-registers = { path = "../barefoc-registers" }
 libm = "0.2"
 embedded-hal = "1.0"
 embedded-io = "0.6"

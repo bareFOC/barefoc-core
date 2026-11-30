@@ -135,22 +135,7 @@ pub enum Pullup {
     USE_EXTERN = 0x01,
 }
 
-/// Health / diagnostic status reported by a position sensor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SensorStatus {
-    /// Sensor is healthy and returning fresh samples.
-    #[default]
-    Ok = 0,
-    /// Communication bus NACK, timeout, or peripheral disconnected.
-    Disconnected = 1,
-    /// Frame CRC / parity check failed.
-    CrcError = 2,
-    /// Magnetic field out of range (too weak / too strong / loss of magnet).
-    MagFieldFault = 3,
-    /// Consecutive samples frozen despite commanded motion or stale timestamp.
-    FrozenSample = 4,
-}
+pub use barefoc_registers::SensorStatus;
 
 // ---------------------------------------------------------------------------
 // Runtime sensor & bus configuration traits
