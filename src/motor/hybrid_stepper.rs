@@ -452,9 +452,9 @@ mod tests {
         d.init().unwrap();
         m.link_driver(d);
         m.set_phase_voltage(0.5, 0.3, 1.0);
-        let (_sa, ca) = libm::sincosf(1.0);
-        let ualpha = ca * 0.3 - libm::sinf(1.0) * 0.5;
-        let ubeta = libm::sinf(1.0) * 0.3 + ca * 0.5;
+        let (sa, ca) = crate::math::sincos(1.0);
+        let ualpha = ca * 0.3 - sa * 0.5;
+        let ubeta = sa * 0.3 + ca * 0.5;
         assert!((m.cfg().Ualpha - ualpha).abs() < 1e-5);
         assert!((m.cfg().Ubeta - ubeta).abs() < 1e-5);
     }

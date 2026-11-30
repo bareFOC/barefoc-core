@@ -6,9 +6,10 @@
 use crate::common::time::Clock;
 use crate::motor::base::FOCMotor;
 use crate::motor::bldc::BLDCMotor;
+use crate::motor::dc::DCMotor;
 use crate::motor::stepper::StepperMotor;
 use crate::traits::current_sense::CurrentSense;
-use crate::traits::driver::{BLDCDriver, StepperDriver};
+use crate::traits::driver::{BLDCDriver, DCDriver, StepperDriver};
 use crate::traits::sensor::Sensor;
 
 /// Unified motor control trait for actuator loops and calibration routines.
@@ -92,5 +93,38 @@ where
     #[inline]
     fn loop_foc(&mut self, clock: &C) {
         FOCMotor::loop_foc(self, clock);
+    }
+}
+
+impl<'clk, S, D, CS, C> MotorControl<C> for DCMotor<'clk, S, D, CS, C>
+where
+    S: Sensor<C>,
+    D: DCDriver,
+    CS: CurrentSense,
+    C: Clock,
+{
+    #[inline]
+    fn shaft_angle(&self) -> f32 {
+        self.shaft_angle()
+    }
+
+    #[inline]
+    fn shaft_velocity(&mut self) -> f32 {
+        self.shaft_velocity()
+    }
+
+    #[inline]
+    fn velocity_limit(&self) -> f32 {
+        self.velocity_limit
+    }
+
+    #[inline]
+    fn move_motor(&mut self, target: f32, _clock: &C) {
+        self.move_motor(target);
+    }
+
+    #[inline]
+    fn loop_foc(&mut self, _clock: &C) {
+        // Brushed DC motors do not require high-speed commutation steps
     }
 }

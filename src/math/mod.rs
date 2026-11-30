@@ -73,6 +73,8 @@
 
 pub mod cordic;
 pub mod fasthash;
+#[cfg(feature = "fast-trig-lut")]
+pub mod trig_lut;
 
 /// `2 * sqrt(3)` — magnitude coefficient used by the Space-Vector PWM
 /// modulators.
@@ -323,7 +325,14 @@ pub fn isset(a: f32) -> bool {
 /// `libm::sinf` because the target MCUs have FPUs.
 #[inline]
 pub fn sin(a: f32) -> f32 {
-    libm::sinf(a)
+    #[cfg(feature = "fast-trig-lut")]
+    {
+        trig_lut::sin_lut(a)
+    }
+    #[cfg(not(feature = "fast-trig-lut"))]
+    {
+        libm::sinf(a)
+    }
 }
 
 /// Cosine of `a` (radians), IEEE-754 correct via `libm::cosf`.
@@ -333,7 +342,14 @@ pub fn sin(a: f32) -> f32 {
 /// with an offset; FOC-rs uses `libm::cosf` directly.
 #[inline]
 pub fn cos(a: f32) -> f32 {
-    libm::cosf(a)
+    #[cfg(feature = "fast-trig-lut")]
+    {
+        trig_lut::cos_lut(a)
+    }
+    #[cfg(not(feature = "fast-trig-lut"))]
+    {
+        libm::cosf(a)
+    }
 }
 
 /// Returns `(sin(a), cos(a))` in a single call.
@@ -346,7 +362,7 @@ pub fn cos(a: f32) -> f32 {
 /// a separate `sincos` can be introduced without breaking this API.
 #[inline]
 pub fn sincos(a: f32) -> (f32, f32) {
-    (libm::sinf(a), libm::cosf(a))
+    (sin(a), cos(a))
 }
 
 /// Two-argument arctangent, IEEE-754 correct via `libm::atan2f`.
@@ -558,8 +574,16 @@ mod tests {
         assert_close(s, sin(a), 0.0);
         assert_close(c, cos(a), 0.0);
         // Spot-check the values too.
-        assert_close(s, libm::sinf(a), 0.0);
-        assert_close(c, libm::cosf(a), 0.0);
+        #[cfg(feature = "fast-trig-lut")]
+        {
+            assert_close(s, libm::sinf(a), 1e-3);
+            assert_close(c, libm::cosf(a), 1e-3);
+        }
+        #[cfg(not(feature = "fast-trig-lut"))]
+        {
+            assert_close(s, libm::sinf(a), 0.0);
+            assert_close(c, libm::cosf(a), 0.0);
+        }
     }
 
     // -----------------------------------------------------------------

@@ -27,7 +27,7 @@ pub use adc::AdcPin;
 pub use bootloader::BootTargetProvider;
 pub use bootloader::BootloaderHandoff;
 pub use current_sense::{CurrentSense, CurrentSenseBase};
-pub use driver::{DriverType, FOCDriver, FocDriverParams, PhaseState};
+pub use driver::{DCDriver, DCDriverParams, DriverType, FOCDriver, FocDriverParams, NoPin, PhaseState};
 pub use sensor::{
     BusConfigError, Direction, Sensor, SensorBase, SensorBusControl, SensorConfig,
     SensorConfigError, SensorRuntimeConfig, SensorStatus,

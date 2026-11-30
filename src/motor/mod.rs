@@ -19,6 +19,7 @@
 pub mod base;
 pub mod bldc;
 pub mod calibration;
+pub mod dc;
 pub mod enums;
 pub mod hybrid_stepper;
 pub mod stepper;

@@ -10,7 +10,9 @@
 //!   Jacobians. Includes [`LinearGear`], [`LutTransmission`], [`AnalyticalLinkage`]
 //!   ([`FourBarLinkage`], [`EccentricCam`]), and [`CoupledDifferential`].
 //! - **[`sensor`]**: Multi-axis synchronous [`Sensor2D`] trait and 1D adapter views.
-//! - **[`actuator`]**: Cascaded dual-loop controllers ([`Actuator1DOF`], [`Actuator2DOF`])
+//! - **[`actuator`]**: Single-loop joint controllers ([`Joint1DOF`], [`Joint2DOF`], no
+//!   output encoder required) and optional cascaded dual-loop controllers
+//!   ([`Actuator1DOF`] / [`DualLoop1DOF`], [`Actuator2DOF`] / [`DualLoop2DOF`])
 //!   combining high-speed inner motor FOC with medium-speed outer joint position control
 //!   and Jacobian gain scheduling ($K_{p,\text{eff}} = K_p / J(\theta)$).
 //! - **[`calibration`]**: 1-call [`AutonomousCalibrator`] and step-by-step
@@ -24,7 +26,9 @@ pub mod sensor;
 pub mod trajectory;
 pub mod transmission;
 
-pub use actuator::{Actuator1DOF, Actuator2DOF, MotorControl};
+pub use actuator::{
+    Actuator1DOF, Actuator2DOF, DualLoop1DOF, DualLoop2DOF, Joint1DOF, Joint2DOF, MotorControl,
+};
 pub use assembly::{
     ActuatorAssembly, CalibTelemetry, JointPidState, JointTelemetry, MotorAxisTelemetry,
     TopologyConfig, TopologyPreset,
@@ -432,6 +436,69 @@ mod tests {
         act2.step_foc(&clock);
         assert_eq!(act2.motor1.loop_foc_count, 1);
         assert_eq!(act2.motor2.loop_foc_count, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-Loop Joint1DOF & Joint2DOF Tests (No Output Encoder)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_joint_1dof_single_loop_without_output_encoder() {
+        let clock = MockClock::new();
+        let mut motor = MockMotor::new();
+        motor.angle = 5.0; // Rotor at 5.0 rad -> joint angle = 5.0 / 10.0 = 0.5 rad
+        let gear = LinearGear::new(10.0);
+
+        let mut joint = Joint1DOF::new(motor, gear);
+
+        // Command joint target = 1.2 rad -> motor target = 1.2 * 10.0 = 12.0 rad
+        let mot_target = joint.step_joint(1.2, &clock);
+        assert!((mot_target - 12.0).abs() < 1e-5);
+        assert!((joint.motor.velocity - 12.0).abs() < 1e-5);
+        assert!((joint.get_joint_angle() - 0.5).abs() < 1e-5);
+        assert!((joint.joint_angle::<MockClock>() - 0.5).abs() < 1e-5);
+
+        // Joint velocity from motor velocity (12.0 rad/s / 10.0 = 1.2 rad/s)
+        assert!((joint.get_joint_velocity::<MockClock>() - 1.2).abs() < 1e-5);
+
+        // Combined step calls both step_joint and step_foc
+        joint.step(0.8, &clock);
+        assert!((joint.last_motor_target - 8.0).abs() < 1e-5);
+        assert_eq!(joint.motor.loop_foc_count, 1);
+    }
+
+    #[test]
+    fn test_joint_2dof_gimbal_coupled_differential_without_output_encoder() {
+        let clock = MockClock::new();
+        let mut m1 = MockMotor::new();
+        let mut m2 = MockMotor::new();
+        // Rotor angles: m1 = 3.0, m2 = 1.0 with symmetric ratio 2.0
+        // pitch = (3.0 + 1.0) / (2 * 2.0) = 1.0 rad
+        // roll  = (3.0 - 1.0) / (2 * 2.0) = 0.5 rad
+        m1.angle = 3.0;
+        m2.angle = 1.0;
+
+        let diff = CoupledDifferential::symmetric(2.0);
+        let mut gimbal = Joint2DOF::new(m1, m2, diff);
+
+        // Command pitch = 0.5 rad, roll = -0.25 rad
+        // Inverse: m1 = 2.0 * (0.5 + (-0.25)) = 0.5 rad
+        //          m2 = 2.0 * (0.5 - (-0.25)) = 1.5 rad
+        let mot_targets = gimbal.step_joint([0.5, -0.25], &clock);
+        assert!((mot_targets[0] - 0.5).abs() < 1e-5);
+        assert!((mot_targets[1] - 1.5).abs() < 1e-5);
+        assert!((gimbal.motor1.velocity - 0.5).abs() < 1e-5);
+        assert!((gimbal.motor2.velocity - 1.5).abs() < 1e-5);
+
+        // Verify forward kinematics joint angle feedback without any Sensor2D
+        let measured = gimbal.get_joint_angles();
+        assert!((measured[0] - 1.0).abs() < 1e-5);
+        assert!((measured[1] - 0.5).abs() < 1e-5);
+
+        // Combined step runs both motors' FOC loops
+        gimbal.step([0.4, 0.1], &clock);
+        assert_eq!(gimbal.motor1.loop_foc_count, 1);
+        assert_eq!(gimbal.motor2.loop_foc_count, 1);
     }
 
     // -----------------------------------------------------------------------

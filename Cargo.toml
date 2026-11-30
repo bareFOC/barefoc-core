@@ -40,6 +40,9 @@ inline-current-sense = []
 # what most production users want. Opt in when you need the
 # blocking measurement (e.g. on a one-shot startup probe).
 magnetic-pwm-blocking = []
+# Uses a 65-entry quarter-wave LUT with linear interpolation for `sin`/`cos`
+# instead of `libm::sinf`/`cosf` on no-FPU MCUs (e.g., RP2040, PY32F072).
+fast-trig-lut = []
 
 [lints.rust]
 unsafe_code = "allow"

@@ -31,5 +31,7 @@
 
 pub mod bldc_3pwm;
 pub mod bldc_6pwm;
+pub mod dc_1pwm;
+pub mod dc_2pwm;
 pub mod stepper_2pwm;
 pub mod stepper_4pwm;
