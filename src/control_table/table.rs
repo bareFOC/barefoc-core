@@ -1,0 +1,1604 @@
+use super::registers::*;
+
+/// Standardized 512-byte Control Table data structure.
+#[derive(Clone, Copy)]
+pub struct ControlTable {
+    bytes: [u8; CONTROL_TABLE_SIZE],
+}
+
+impl Default for ControlTable {
+    fn default() -> Self {
+        let mut table = Self {
+            bytes: [0u8; CONTROL_TABLE_SIZE],
+        };
+        table.load_factory_defaults();
+        table
+    }
+}
+
+impl ControlTable {
+    /// Register offset for device bus target address (`0x06`).
+    pub const NODE_ID: usize = REG_NODE_ID;
+    /// Register offset for warm bootloader reboot command (`0x0B`).
+    pub const CMD_REBOOT_BOOTLOADER: usize = REG_CMD_REBOOT_BOOTLOADER;
+    /// Register offset for interactive guided calibration trigger (`0x0C`).
+    pub const CMD_RUN_CALIBRATION: usize = REG_CMD_RUN_CALIBRATION;
+    /// Register offset for calibration voltage safe clamp (`0x24`).
+    pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
+    /// Register offset for calibration validity status flag (`0x25`).
+    pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
+    /// Register offset for velocity loop proportional gain Kp (`0x48`).
+    pub const KP_VELOCITY: usize = REG_KP_VELOCITY;
+
+    /// Create a zero-initialized Control Table.
+    pub const fn empty() -> Self {
+        Self {
+            bytes: [0u8; CONTROL_TABLE_SIZE],
+        }
+    }
+
+    /// Create a new Control Table initialized with factory defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset all EEPROM and RAM parameters to factory defaults.
+    pub fn load_factory_defaults(&mut self) {
+        self.bytes.fill(0);
+
+        // EEPROM Identification
+        self.write_u16(REG_MODEL_NUMBER, 0x0503);
+        self.write_u8(REG_FIRMWARE_VERSION, 0x01);
+        self.write_u8(REG_PROTOCOL_VERSION, 0x02);
+        self.write_u8(REG_NODE_ID, 0x40); // Default address 0x40 (offset 0x06)
+        self.write_u8(REG_BOARD_NODE_ID, 0x40); // Default address 0x40 (offset 0x10)
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0x00);
+        self.write_u8(REG_CMD_RUN_CALIBRATION, 0x00);
+        self.write_u8(REG_JOINT0_ADDR, 0);
+        self.write_u8(REG_JOINT1_ADDR, 1);
+        self.write_u8(REG_JOINT2_ADDR, 2);
+        self.write_u8(REG_JOINT3_ADDR, 3);
+        self.write_f32(REG_CALIBRATION_VOLTAGE, 1.5);
+        self.write_u8(REG_CALIBRATION_VALID, 0x00);
+        self.write_f32(REG_KP_VELOCITY, 0.5);
+
+        // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5F)
+        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 1_000_000);
+        self.write_u8(REG_SENSOR_RANGE, 1); // Range::High
+        self.write_u8(REG_SENSOR_AVERAGING, 0); // Avg1x
+        self.write_u8(REG_SENSOR_CRC_ENABLE, 0); // CRC disabled
+        self.write_u32(REG_PWM_FREQUENCY_HZ, DEFAULT_PWM_FREQUENCY_HZ);
+
+        // Linear 4-Axis Motor Bank Defaults (0x60..0xDF)
+        for i in 0..4 {
+            self.set_motor_zero_electric_angle(i, f32::NAN);
+            self.set_motor_sensor_direction(i, 0); // UNKNOWN
+        }
+
+        self.write_u8(REG_OPERATING_MODE, OperatingMode::Position as u8);
+        self.write_u8(REG_SECONDARY_ID, 0xFD);
+        self.write_u8(REG_TOPOLOGY_PRESET, TopologyPreset::Independent4x1Dof as u8);
+        self.write_u8(REG_COUPLING_MASK, 0x00);
+
+        // Soft Limits & Protection
+        self.write_f32(REG_HOMING_OFFSET, 0.0);
+        self.write_f32(REG_CURRENT_LIMIT, 1.5); // 1.5 A for DRV8411
+        self.write_f32(REG_ACCELERATION_LIMIT, 50.0); // 50 rad/s^2
+        self.write_f32(REG_VELOCITY_LIMIT, 25.0); // 25 rad/s
+        self.write_f32(REG_MIN_POSITION_LIMIT, -3.14159265);
+        self.write_f32(REG_MAX_POSITION_LIMIT, 3.14159265);
+        self.write_f32(REG_VOLTAGE_LIMIT, 5.0); // 5.0 V
+        self.write_f32(REG_TEMPERATURE_LIMIT, 75.0); // 75 deg C thermal trip (MOSFET alias)
+        self.write_f32(REG_TEMP_LIMIT_MCU, 75.0); // MCU thermal trip
+        self.write_f32(REG_TEMP_LIMIT_MOTOR, 75.0); // Motor winding thermal trip
+        self.write_f32(REG_MIN_BUS_VOLTAGE, 3.0); // 3.0 V undervoltage
+        self.write_f32(REG_MAX_BUS_VOLTAGE, 7.0); // 7.0 V overvoltage
+
+        // Default Control Gains
+        self.write_f32(REG_POS_P_GAIN, 20.0);
+        self.write_f32(REG_POS_I_GAIN, 0.0);
+        self.write_f32(REG_POS_D_GAIN, 0.1);
+
+        self.write_f32(REG_VEL_P_GAIN, 0.5);
+        self.write_f32(REG_VEL_I_GAIN, 10.0);
+        self.write_f32(REG_VEL_D_GAIN, 0.0);
+
+        self.write_f32(REG_CURRENT_P_GAIN, 3.0);
+        self.write_f32(REG_CURRENT_I_GAIN, 300.0);
+        self.write_f32(REG_CURRENT_D_GAIN, 0.0);
+
+        // Volatile defaults
+        self.write_u8(REG_TORQUE_ENABLE, 0); // Disabled by default
+        // New zones report NAN until a sensor is fitted; the legacy u16 MOSFET
+        // channel stays zero-initialized at 0x142.
+        self.write_f32(REG_PRESENT_TEMP_MCU, f32::NAN);
+        self.write_f32(REG_PRESENT_TEMP_MOTOR, f32::NAN);
+
+        // Extended telemetry: unequipped float channels report NAN, while
+        // integer / status channels stay zero-initialized above.
+        for offset in [
+            REG_PRESENT_BUS_CURRENT,
+            REG_PRESENT_BUS_POWER,
+            REG_ACCUMULATED_ENERGY,
+            REG_FOC_IQ_MEASURED,
+            REG_FOC_ID_MEASURED,
+            REG_MODULATION_INDEX,
+            REG_PRESENT_TORQUE,
+            REG_PRESENT_ACCELERATION,
+            REG_TRACKING_ERROR,
+            REG_GEAR_DEFLECTION,
+            REG_GOAL_TORQUE_FF,
+            REG_IMPEDANCE_KP,
+            REG_IMPEDANCE_KD,
+            REG_MAG_FIELD_MAGNITUDE,
+            REG_IN_POSITION_BAND,
+            REG_POSITION_DEADBAND,
+            REG_TOTAL_OPERATING_HOURS,
+        ] {
+            self.write_f32(offset, f32::NAN);
+        }
+        self.write_f64(REG_TOTAL_REVOLUTIONS, f64::NAN);
+
+        self.write_f32(REG_PROFILE_VELOCITY, 10.0);
+        self.write_f32(REG_PROFILE_ACCELERATION, 25.0);
+    }
+
+    /// Read an immutable byte slice of the entire 512-byte table.
+    pub fn as_bytes(&self) -> &[u8; CONTROL_TABLE_SIZE] {
+        &self.bytes
+    }
+
+    /// Access the raw byte buffer mutably.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; CONTROL_TABLE_SIZE] {
+        &mut self.bytes
+    }
+
+    /// Read an immutable view of the 224-byte non-volatile EEPROM section.
+    pub fn eeprom_bytes(&self) -> &[u8; EEPROM_AREA_SIZE] {
+        let slice: &[u8] = &self.bytes[0..EEPROM_AREA_SIZE];
+        slice.try_into().unwrap()
+    }
+
+    /// Read a mutable view of the 224-byte non-volatile EEPROM section.
+    pub fn eeprom_bytes_mut(&mut self) -> &mut [u8; EEPROM_AREA_SIZE] {
+        let slice: &mut [u8] = &mut self.bytes[0..EEPROM_AREA_SIZE];
+        slice.try_into().unwrap()
+    }
+
+    /// Read an immutable view of the 288-byte volatile RAM section.
+    pub fn ram_bytes(&self) -> &[u8; RAM_AREA_SIZE] {
+        let slice: &[u8] = &self.bytes[EEPROM_AREA_SIZE..CONTROL_TABLE_SIZE];
+        slice.try_into().unwrap()
+    }
+
+    /// Read a mutable view of the 288-byte volatile RAM section.
+    pub fn ram_bytes_mut(&mut self) -> &mut [u8; RAM_AREA_SIZE] {
+        let slice: &mut [u8] = &mut self.bytes[EEPROM_AREA_SIZE..CONTROL_TABLE_SIZE];
+        slice.try_into().unwrap()
+    }
+
+    // Direct offset helpers
+    pub fn read_u8(&self, offset: usize) -> u8 {
+        if offset < CONTROL_TABLE_SIZE {
+            self.bytes[offset]
+        } else {
+            0
+        }
+    }
+
+    pub fn write_u8(&mut self, offset: usize, val: u8) {
+        if offset < CONTROL_TABLE_SIZE {
+            self.bytes[offset] = val;
+        }
+    }
+
+    pub fn read_u16(&self, offset: usize) -> u16 {
+        if offset + 2 <= CONTROL_TABLE_SIZE {
+            u16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]])
+        } else {
+            0
+        }
+    }
+
+    pub fn write_u16(&mut self, offset: usize, val: u16) {
+        if offset + 2 <= CONTROL_TABLE_SIZE {
+            let b = val.to_le_bytes();
+            self.bytes[offset..offset + 2].copy_from_slice(&b);
+        }
+    }
+
+    pub fn read_i32(&self, offset: usize) -> i32 {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            i32::from_le_bytes([
+                self.bytes[offset],
+                self.bytes[offset + 1],
+                self.bytes[offset + 2],
+                self.bytes[offset + 3],
+            ])
+        } else {
+            0
+        }
+    }
+
+    pub fn write_i32(&mut self, offset: usize, val: i32) {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            let b = val.to_le_bytes();
+            self.bytes[offset..offset + 4].copy_from_slice(&b);
+        }
+    }
+
+    pub fn read_f32(&self, offset: usize) -> f32 {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            f32::from_le_bytes([
+                self.bytes[offset],
+                self.bytes[offset + 1],
+                self.bytes[offset + 2],
+                self.bytes[offset + 3],
+            ])
+        } else {
+            0.0
+        }
+    }
+
+    pub fn write_f32(&mut self, offset: usize, val: f32) {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            let b = val.to_le_bytes();
+            self.bytes[offset..offset + 4].copy_from_slice(&b);
+        }
+    }
+
+    /// Read a little-endian 64-bit float (f64) from `offset`.
+    ///
+    /// Used by the 64-bit odometer channel at [`REG_TOTAL_REVOLUTIONS`].
+    pub fn read_f64(&self, offset: usize) -> f64 {
+        if offset + 8 <= CONTROL_TABLE_SIZE {
+            f64::from_le_bytes([
+                self.bytes[offset],
+                self.bytes[offset + 1],
+                self.bytes[offset + 2],
+                self.bytes[offset + 3],
+                self.bytes[offset + 4],
+                self.bytes[offset + 5],
+                self.bytes[offset + 6],
+                self.bytes[offset + 7],
+            ])
+        } else {
+            0.0
+        }
+    }
+
+    /// Write a little-endian 64-bit float (f64) to `offset`.
+    ///
+    /// Used by the 64-bit odometer channel at [`REG_TOTAL_REVOLUTIONS`].
+    pub fn write_f64(&mut self, offset: usize, val: f64) {
+        if offset + 8 <= CONTROL_TABLE_SIZE {
+            let b = val.to_le_bytes();
+            self.bytes[offset..offset + 8].copy_from_slice(&b);
+        }
+    }
+
+    /// Read a little-endian 32-bit unsigned integer from `offset`.
+    pub fn read_u32(&self, offset: usize) -> u32 {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            u32::from_le_bytes([
+                self.bytes[offset],
+                self.bytes[offset + 1],
+                self.bytes[offset + 2],
+                self.bytes[offset + 3],
+            ])
+        } else {
+            0
+        }
+    }
+
+    /// Write a little-endian 32-bit unsigned integer to `offset`.
+    pub fn write_u32(&mut self, offset: usize, val: u32) {
+        if offset + 4 <= CONTROL_TABLE_SIZE {
+            let b = val.to_le_bytes();
+            self.bytes[offset..offset + 4].copy_from_slice(&b);
+        }
+    }
+
+    // Typed field getters and setters
+    /// Read hardware silicon UID (12 bytes, RO).
+    pub fn hardware_uid(&self) -> &[u8; 12] {
+        let slice = &self.bytes[REG_HARDWARE_UID..REG_HARDWARE_UID + 12];
+        slice.try_into().unwrap()
+    }
+
+    /// Set hardware silicon UID (12 bytes).
+    pub fn set_hardware_uid(&mut self, uid: &[u8; 12]) {
+        self.bytes[REG_HARDWARE_UID..REG_HARDWARE_UID + 12].copy_from_slice(uid);
+    }
+
+    /// Read user-configurable board name (up to 15 bytes null-padded UTF-8).
+    pub fn board_name(&self) -> &str {
+        let slice = &self.bytes[REG_BOARD_NAME..REG_BOARD_NAME + 15];
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        core::str::from_utf8(&slice[..len]).unwrap_or("")
+    }
+
+    /// Set user-configurable board name (up to 15 bytes null-padded UTF-8).
+    pub fn set_board_name(&mut self, name: &str) {
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(15);
+        self.bytes[REG_BOARD_NAME..REG_BOARD_NAME + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.bytes[REG_BOARD_NAME + copy_len..REG_BOARD_NAME + 15].fill(0);
+    }
+
+    /// Read board node ID (device address, 0..127).
+    pub fn board_node_id(&self) -> u8 {
+        let b = self.read_u8(REG_BOARD_NODE_ID);
+        if b != 0 {
+            b
+        } else {
+            self.read_u8(REG_NODE_ID)
+        }
+    }
+
+    /// Set board node ID (device address, 0..127).
+    pub fn set_board_node_id(&mut self, id: u8) {
+        self.write_u8(REG_BOARD_NODE_ID, id);
+        self.write_u8(REG_NODE_ID, id);
+    }
+
+    /// Read joint servo address (0..127) for joint `index` (0..3).
+    pub fn joint_addr(&self, index: usize) -> u8 {
+        match index {
+            0 => self.read_u8(REG_JOINT0_ADDR),
+            1 => self.read_u8(REG_JOINT1_ADDR),
+            2 => self.read_u8(REG_JOINT2_ADDR),
+            3 => self.read_u8(REG_JOINT3_ADDR),
+            _ => 0,
+        }
+    }
+
+    /// Set joint servo address (0..127) for joint `index` (0..3).
+    pub fn set_joint_addr(&mut self, index: usize, addr: u8) {
+        let clamped = addr.min(127);
+        let offset = match index {
+            0 => REG_JOINT0_ADDR,
+            1 => REG_JOINT1_ADDR,
+            2 => REG_JOINT2_ADDR,
+            3 => REG_JOINT3_ADDR,
+            _ => return,
+        };
+        self.write_u8(offset, clamped);
+    }
+
+    /// Read joint name (up to 15 bytes null-padded UTF-8) for joint `index` (0..3).
+    pub fn joint_name(&self, index: usize) -> &str {
+        let offset = match index {
+            0 => REG_JOINT0_NAME,
+            1 => REG_JOINT1_NAME,
+            2 => REG_JOINT2_NAME,
+            3 => REG_JOINT3_NAME,
+            _ => return "",
+        };
+        let slice = &self.bytes[offset..offset + 15];
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        core::str::from_utf8(&slice[..len]).unwrap_or("")
+    }
+
+    /// Set joint name (up to 15 bytes null-padded UTF-8) for joint `index` (0..3).
+    pub fn set_joint_name(&mut self, index: usize, name: &str) {
+        let offset = match index {
+            0 => REG_JOINT0_NAME,
+            1 => REG_JOINT1_NAME,
+            2 => REG_JOINT2_NAME,
+            3 => REG_JOINT3_NAME,
+            _ => return,
+        };
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(15);
+        self.bytes[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.bytes[offset + copy_len..offset + 15].fill(0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Motor Bank Parameter Accessors (Index 0..3)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn motor_base(index: usize) -> Option<usize> {
+        if index < 4 {
+            Some(MOTOR_BANK_START + index * MOTOR_SLOT_SIZE)
+        } else {
+            None
+        }
+    }
+
+    /// Read motor pole pairs (u16) for motor `index` (0..3).
+    pub fn motor_pole_pairs(&self, index: usize) -> u16 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_u16(base + REG_MOTORx_POLE_PAIRS),
+            None => 0,
+        }
+    }
+
+    /// Set motor pole pairs (u16) for motor `index` (0..3).
+    pub fn set_motor_pole_pairs(&mut self, index: usize, val: u16) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_u16(base + REG_MOTORx_POLE_PAIRS, val);
+        }
+    }
+
+    /// Read motor phase resistance in Ohms (f32) for motor `index` (0..3).
+    pub fn motor_phase_resistance(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_PHASE_RESISTANCE),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor phase resistance in Ohms (f32) for motor `index` (0..3).
+    pub fn set_motor_phase_resistance(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_PHASE_RESISTANCE, val);
+        }
+    }
+
+    /// Read motor phase inductance in Henries (f32) for motor `index` (0..3).
+    pub fn motor_phase_inductance(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_PHASE_INDUCTANCE),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor phase inductance in Henries (f32) for motor `index` (0..3).
+    pub fn set_motor_phase_inductance(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_PHASE_INDUCTANCE, val);
+        }
+    }
+
+    /// Read motor KV rating (rpm/V) (f32) for motor `index` (0..3).
+    pub fn motor_kv_rating(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_KV_RATING),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor KV rating (rpm/V) (f32) for motor `index` (0..3).
+    pub fn set_motor_kv_rating(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_KV_RATING, val);
+        }
+    }
+
+    /// Read calibrated zero electrical angle (f32, rad) for motor `index` (0..3).
+    /// Returns `f32::NAN` if uncalibrated or index is out of bounds.
+    pub fn motor_zero_electric_angle(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_ZERO_ELECTRIC_ANGLE),
+            None => f32::NAN,
+        }
+    }
+
+    /// Set calibrated zero electrical angle (f32, rad) for motor `index` (0..3).
+    pub fn set_motor_zero_electric_angle(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_ZERO_ELECTRIC_ANGLE, val);
+        }
+    }
+
+    /// Read calibrated sensor direction (u8: 0=Unknown, 1=CW, 255=CCW) for motor `index` (0..3).
+    pub fn motor_sensor_direction(&self, index: usize) -> u8 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_u8(base + REG_MOTORx_SENSOR_DIRECTION),
+            None => 0,
+        }
+    }
+
+    /// Set calibrated sensor direction (u8: 0=Unknown, 1=CW, 255=CCW) for motor `index` (0..3).
+    pub fn set_motor_sensor_direction(&mut self, index: usize, val: u8) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_u8(base + REG_MOTORx_SENSOR_DIRECTION, val);
+        }
+    }
+
+    /// Read sensor type (u8: 0=Default Onboard, 1=AS5600, 2=MT6701, 3=ABZ) for motor `index` (0..3).
+    pub fn motor_sensor_type(&self, index: usize) -> u8 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_u8(base + REG_MOTORx_SENSOR_TYPE),
+            None => 0,
+        }
+    }
+
+    /// Set sensor type (u8: 0=Default Onboard, 1=AS5600, 2=MT6701, 3=ABZ) for motor `index` (0..3).
+    pub fn set_motor_sensor_type(&mut self, index: usize, val: u8) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_u8(base + REG_MOTORx_SENSOR_TYPE, val);
+        }
+    }
+
+    /// Read voltage alignment magnitude (f32, V) for motor `index` (0..3).
+    pub fn motor_voltage_align(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_VOLTAGE_ALIGN),
+            None => 0.0,
+        }
+    }
+
+    /// Set voltage alignment magnitude (f32, V) for motor `index` (0..3).
+    pub fn set_motor_voltage_align(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_VOLTAGE_ALIGN, val);
+        }
+    }
+
+    /// Read motor homing offset (f32, rad) for motor `index` (0..3).
+    pub fn motor_homing_offset(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_HOMING_OFFSET),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor homing offset (f32, rad) for motor `index` (0..3).
+    pub fn set_motor_homing_offset(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_HOMING_OFFSET, val);
+        }
+    }
+
+    /// Read motor phase A current sense offset (f32, A) for motor `index` (0..3).
+    pub fn motor_current_offset_a(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_CURRENT_OFFSET_A),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor phase A current sense offset (f32, A) for motor `index` (0..3).
+    pub fn set_motor_current_offset_a(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_CURRENT_OFFSET_A, val);
+        }
+    }
+
+    /// Read motor phase B current sense offset (f32, A) for motor `index` (0..3).
+    pub fn motor_current_offset_b(&self, index: usize) -> f32 {
+        match Self::motor_base(index) {
+            Some(base) => self.read_f32(base + REG_MOTORx_CURRENT_OFFSET_B),
+            None => 0.0,
+        }
+    }
+
+    /// Set motor phase B current sense offset (f32, A) for motor `index` (0..3).
+    pub fn set_motor_current_offset_b(&mut self, index: usize, val: f32) {
+        if let Some(base) = Self::motor_base(index) {
+            self.write_f32(base + REG_MOTORx_CURRENT_OFFSET_B, val);
+        }
+    }
+
+    pub fn node_id(&self) -> u8 {
+        let n = self.read_u8(REG_NODE_ID);
+        if (0x08..=0x77).contains(&n) {
+            n
+        } else {
+            let b = self.read_u8(REG_BOARD_NODE_ID);
+            if (0x08..=0x77).contains(&b) {
+                b
+            } else {
+                0x40
+            }
+        }
+    }
+
+    pub fn set_node_id(&mut self, id: u8) {
+        self.write_u8(REG_NODE_ID, id);
+        self.write_u8(REG_BOARD_NODE_ID, id);
+    }
+
+    /// Check if a bootloader reboot command was written (`0x01` to offset `0x0B` or `0xF0` to `0x122`).
+    pub fn is_reboot_bootloader_requested(&self) -> bool {
+        self.read_u8(REG_CMD_REBOOT_BOOTLOADER) == CMD_BOOTLOADER_REBOOT
+            || self.read_u8(REG_REBOOT_CMD) == CMD_REBOOT_BOOTLOADER
+    }
+
+    /// Clear bootloader reboot command register.
+    pub fn clear_reboot_bootloader_request(&mut self) {
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0);
+        self.write_u8(REG_REBOOT_CMD, 0);
+    }
+
+    /// Check and clear bootloader reboot command request.
+    pub fn check_and_clear_reboot_bootloader(&mut self) -> bool {
+        if self.is_reboot_bootloader_requested() {
+            self.clear_reboot_bootloader_request();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Issue a request to reboot into BareBoot bootloader via Register 0x0B.
+    pub fn request_bootloader_reboot(&mut self) {
+        self.write_u8(REG_CMD_REBOOT_BOOTLOADER, CMD_BOOTLOADER_REBOOT);
+    }
+
+    /// Check if guided calibration was requested (`0x01` to offset `0x0C` or `0x01` to `0xB0`).
+    pub fn is_calibration_requested(&self) -> bool {
+        self.read_u8(REG_CMD_RUN_CALIBRATION) == CMD_RUN_CALIBRATION
+            || self.read_u8(REG_CALIB_CMD) == CMD_CALIB_ALIGN
+    }
+
+    /// Clear calibration command request.
+    pub fn clear_calibration_request(&mut self) {
+        self.write_u8(REG_CMD_RUN_CALIBRATION, 0);
+        self.write_u8(REG_CALIB_CMD, 0);
+    }
+
+    /// Check and clear calibration command request.
+    pub fn check_and_clear_calibration_request(&mut self) -> bool {
+        if self.is_calibration_requested() {
+            self.clear_calibration_request();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Request execution of guided motor calibration via Register 0x0C.
+    pub fn request_calibration(&mut self) {
+        self.write_u8(REG_CMD_RUN_CALIBRATION, CMD_RUN_CALIBRATION);
+    }
+
+    /// Read calibration safety voltage clamp (f32, V, default 1.5 V).
+    pub fn calibration_voltage(&self) -> f32 {
+        let v = self.read_f32(REG_CALIBRATION_VOLTAGE);
+        if v <= 0.0 || v.is_nan() {
+            1.5
+        } else {
+            v
+        }
+    }
+
+    /// Set calibration safety voltage clamp (f32, V).
+    pub fn set_calibration_voltage(&mut self, volts: f32) {
+        self.write_f32(REG_CALIBRATION_VOLTAGE, volts);
+    }
+
+    /// Check if calibration validity flag is set.
+    pub fn is_calibration_valid(&self) -> bool {
+        self.read_u8(REG_CALIBRATION_VALID) == 1
+    }
+
+    /// Set or clear calibration validity flag.
+    pub fn set_calibration_valid(&mut self, valid: bool) {
+        self.write_u8(REG_CALIBRATION_VALID, if valid { 1 } else { 0 });
+    }
+
+    /// Read velocity loop proportional gain Kp (Register 0x48 or 0x118).
+    pub fn vel_p_gain(&self) -> f32 {
+        let v = self.read_f32(REG_KP_VELOCITY);
+        if v != 0.0 {
+            v
+        } else {
+            self.read_f32(REG_VEL_P_GAIN)
+        }
+    }
+
+    /// Set velocity loop proportional gain Kp (updates both Register 0x48 and 0x118).
+    pub fn set_vel_p_gain(&mut self, gain: f32) {
+        self.write_f32(REG_KP_VELOCITY, gain);
+        self.write_f32(REG_VEL_P_GAIN, gain);
+    }
+
+    pub fn operating_mode(&self) -> OperatingMode {
+        OperatingMode::try_from(self.read_u8(REG_OPERATING_MODE)).unwrap_or(OperatingMode::Position)
+    }
+
+    pub fn set_operating_mode(&mut self, mode: OperatingMode) {
+        self.write_u8(REG_OPERATING_MODE, mode as u8);
+    }
+
+    pub fn topology_preset(&self) -> TopologyPreset {
+        TopologyPreset::try_from(self.read_u8(REG_TOPOLOGY_PRESET))
+            .unwrap_or(TopologyPreset::Independent4x1Dof)
+    }
+
+    pub fn set_topology_preset(&mut self, preset: TopologyPreset) {
+        self.write_u8(REG_TOPOLOGY_PRESET, preset as u8);
+    }
+
+    pub fn coupling_mask(&self) -> u8 {
+        self.read_u8(REG_COUPLING_MASK)
+    }
+
+    pub fn set_coupling_mask(&mut self, mask: u8) {
+        self.write_u8(REG_COUPLING_MASK, mask);
+    }
+
+    pub fn torque_enable(&self) -> bool {
+        self.read_u8(REG_TORQUE_ENABLE) != 0
+    }
+
+    pub fn set_torque_enable(&mut self, enable: bool) {
+        self.write_u8(REG_TORQUE_ENABLE, if enable { 1 } else { 0 });
+    }
+
+    pub fn goal_position(&self) -> f32 {
+        self.read_f32(REG_GOAL_POSITION)
+    }
+
+    pub fn set_goal_position(&mut self, pos: f32) {
+        self.write_f32(REG_GOAL_POSITION, pos);
+    }
+
+    pub fn goal_velocity(&self) -> f32 {
+        self.read_f32(REG_GOAL_VELOCITY)
+    }
+
+    pub fn set_goal_velocity(&mut self, vel: f32) {
+        self.write_f32(REG_GOAL_VELOCITY, vel);
+    }
+
+    pub fn goal_current(&self) -> f32 {
+        self.read_f32(REG_GOAL_CURRENT)
+    }
+
+    pub fn set_goal_current(&mut self, current: f32) {
+        self.write_f32(REG_GOAL_CURRENT, current);
+    }
+
+    pub fn goal_voltage(&self) -> f32 {
+        self.read_f32(REG_GOAL_VOLTAGE)
+    }
+
+    pub fn set_goal_voltage(&mut self, volt: f32) {
+        self.write_f32(REG_GOAL_VOLTAGE, volt);
+    }
+
+    pub fn current_limit(&self) -> f32 {
+        self.read_f32(REG_CURRENT_LIMIT)
+    }
+
+    pub fn velocity_limit(&self) -> f32 {
+        self.read_f32(REG_VELOCITY_LIMIT)
+    }
+
+    pub fn acceleration_limit(&self) -> f32 {
+        self.read_f32(REG_ACCELERATION_LIMIT)
+    }
+
+    pub fn min_position_limit(&self) -> f32 {
+        self.read_f32(REG_MIN_POSITION_LIMIT)
+    }
+
+    pub fn max_position_limit(&self) -> f32 {
+        self.read_f32(REG_MAX_POSITION_LIMIT)
+    }
+
+    pub fn voltage_limit(&self) -> f32 {
+        self.read_f32(REG_VOLTAGE_LIMIT)
+    }
+
+    pub fn temperature_limit(&self) -> f32 {
+        self.read_f32(REG_TEMPERATURE_LIMIT)
+    }
+
+    pub fn min_bus_voltage(&self) -> f32 {
+        self.read_f32(REG_MIN_BUS_VOLTAGE)
+    }
+
+    pub fn max_bus_voltage(&self) -> f32 {
+        self.read_f32(REG_MAX_BUS_VOLTAGE)
+    }
+
+    pub fn hardware_error_status(&self) -> u16 {
+        self.read_u16(REG_HARDWARE_ERROR_STATUS)
+    }
+
+    pub fn set_hardware_error_status(&mut self, status: u16) {
+        self.write_u16(REG_HARDWARE_ERROR_STATUS, status);
+    }
+
+    pub fn set_error_flag(&mut self, flag: u16) {
+        let cur = self.hardware_error_status();
+        self.set_hardware_error_status(cur | flag);
+    }
+
+    pub fn clear_error_flag(&mut self, flag: u16) {
+        let cur = self.hardware_error_status();
+        self.set_hardware_error_status(cur & !flag);
+    }
+
+    /// Enforce soft travel and rate limits on setpoints based on configured limits.
+    pub fn enforce_limits(&mut self) {
+        let min_pos = self.min_position_limit();
+        let max_pos = self.max_position_limit();
+        if min_pos < max_pos {
+            let goal_p = self.goal_position();
+            if goal_p < min_pos {
+                self.set_goal_position(min_pos);
+                self.set_error_flag(error_flags::POSITION_LIMIT);
+            } else if goal_p > max_pos {
+                self.set_goal_position(max_pos);
+                self.set_error_flag(error_flags::POSITION_LIMIT);
+            }
+        }
+
+        let vel_lim = self.velocity_limit();
+        if vel_lim > 0.0 {
+            let goal_v = self.goal_velocity();
+            if libm::fabsf(goal_v) > vel_lim {
+                let clamped = if goal_v > 0.0 { vel_lim } else { -vel_lim };
+                self.set_goal_velocity(clamped);
+                self.set_error_flag(error_flags::VELOCITY_LIMIT);
+            }
+        }
+
+        let curr_lim = self.current_limit();
+        if curr_lim > 0.0 {
+            let goal_i = self.goal_current();
+            if libm::fabsf(goal_i) > curr_lim {
+                let clamped = if goal_i > 0.0 { curr_lim } else { -curr_lim };
+                self.set_goal_current(clamped);
+            }
+        }
+
+        let volt_lim = self.voltage_limit();
+        if volt_lim > 0.0 {
+            let goal_u = self.goal_voltage();
+            if libm::fabsf(goal_u) > volt_lim {
+                let clamped = if goal_u > 0.0 { volt_lim } else { -volt_lim };
+                self.set_goal_voltage(clamped);
+            }
+        }
+    }
+
+    /// Evaluate hardware telemetry against safety cutoffs and update `HardwareErrorStatus`.
+    ///
+    /// Legacy single-temperature entry point, retained so existing callers keep
+    /// compiling. The `temp` argument is treated as the MOSFET zone; the MCU and
+    /// motor zones are reported unequipped. Use [`Self::evaluate_errors_zones`]
+    /// to evaluate all three zones independently.
+    ///
+    /// If an overcurrent or thermal shutdown trip occurs, automatically disarms
+    /// motor torque into Coast mode.
+    pub fn evaluate_errors(&mut self, current: f32, bus_voltage: f32, temp: f32) {
+        self.evaluate_errors_zones(
+            current,
+            bus_voltage,
+            ThermalReadings {
+                mosfet: temp,
+                ..ThermalReadings::unequipped()
+            },
+        );
+    }
+
+    /// Evaluate current, bus voltage and all three thermal zones independently.
+    ///
+    /// Each zone is compared against its own limit register. A violation sets
+    /// the zone's `OVERHEAT_*` flag (bits 8/9/10), the aggregate `OVERHEAT` flag
+    /// (bit 1) and clears `REG_TORQUE_ENABLE`, disarming the bridge into Coast
+    /// mode. `f32::NAN` samples mark unequipped zones and never trip a limit.
+    /// Fault flags latch until firmware explicitly clears them.
+    pub fn evaluate_errors_zones(
+        &mut self,
+        current: f32,
+        bus_voltage: f32,
+        temps: ThermalReadings,
+    ) {
+        // Overcurrent evaluation
+        let curr_lim = self.current_limit();
+        if curr_lim > 0.0 && libm::fabsf(current) > curr_lim {
+            self.set_error_flag(error_flags::OVERCURRENT);
+            self.set_torque_enable(false); // Disarm bridge into Coast mode
+        }
+
+        // Thermal shutdown: evaluate MOSFET, MCU and motor independently.
+        for (zone, temp) in [
+            (ThermalZone::MOSFET, temps.mosfet),
+            (ThermalZone::MCU, temps.mcu),
+            (ThermalZone::MOTOR, temps.motor),
+        ] {
+            let limit = self.read_f32(zone.limit_register());
+            if limit > 0.0 && !temp.is_nan() && temp > limit {
+                self.set_error_flag(error_flags::OVERHEAT | zone.error_flag());
+                self.set_torque_enable(false); // Disarm bridge into Coast mode
+            }
+        }
+
+        // Bus voltage checks
+        let min_v = self.min_bus_voltage();
+        let max_v = self.max_bus_voltage();
+        if min_v > 0.0 && bus_voltage < min_v {
+            self.set_error_flag(error_flags::UNDERVOLTAGE);
+            self.set_torque_enable(false); // Disarm bridge into Coast mode
+        } else {
+            self.clear_error_flag(error_flags::UNDERVOLTAGE);
+        }
+
+        if max_v > 0.0 && bus_voltage > max_v {
+            self.set_error_flag(error_flags::OVERVOLTAGE);
+            self.set_torque_enable(false); // Disarm bridge into Coast mode
+        } else {
+            self.clear_error_flag(error_flags::OVERVOLTAGE);
+        }
+    }
+
+    /// Read calibration command byte from `REG_CALIB_CMD` (0xB0).
+    pub fn calib_cmd(&self) -> u8 {
+        self.read_u8(REG_CALIB_CMD)
+    }
+
+    /// Write calibration command byte to `REG_CALIB_CMD` (0xB0).
+    pub fn set_calib_cmd(&mut self, val: u8) {
+        self.write_u8(REG_CALIB_CMD, val);
+    }
+
+    /// Read global / primary joint homing offset (rad) from `REG_HOMING_OFFSET` (0xE4).
+    pub fn homing_offset(&self) -> f32 {
+        self.read_f32(REG_HOMING_OFFSET)
+    }
+
+    /// Set global / primary joint homing offset (rad) in `REG_HOMING_OFFSET` (0xE4).
+    pub fn set_homing_offset(&mut self, val: f32) {
+        self.write_f32(REG_HOMING_OFFSET, val);
+    }
+
+    /// Read measured shaft / joint position (rad) from `REG_PRESENT_POSITION` (0x144).
+    pub fn present_position(&self) -> f32 {
+        self.read_f32(REG_PRESENT_POSITION)
+    }
+
+    /// Set measured shaft / joint position (rad) in `REG_PRESENT_POSITION` (0x144).
+    pub fn set_present_position(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_POSITION, val);
+    }
+
+    /// Read measured shaft velocity (rad/s) from `REG_PRESENT_VELOCITY` (0x148).
+    pub fn present_velocity(&self) -> f32 {
+        self.read_f32(REG_PRESENT_VELOCITY)
+    }
+
+    /// Set measured shaft velocity (rad/s) in `REG_PRESENT_VELOCITY` (0x148).
+    pub fn set_present_velocity(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_VELOCITY, val);
+    }
+
+    /// Read measured motor current (A) from `REG_PRESENT_CURRENT` (0x14C).
+    pub fn present_current(&self) -> f32 {
+        self.read_f32(REG_PRESENT_CURRENT)
+    }
+
+    /// Set measured motor current (A) in `REG_PRESENT_CURRENT` (0x14C).
+    pub fn set_present_current(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_CURRENT, val);
+    }
+
+    /// Read applied phase voltage (V) from `REG_PRESENT_VOLTAGE` (0x150).
+    pub fn present_voltage(&self) -> f32 {
+        self.read_f32(REG_PRESENT_VOLTAGE)
+    }
+
+    /// Set applied phase voltage (V) in `REG_PRESENT_VOLTAGE` (0x150).
+    pub fn set_present_voltage(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_VOLTAGE, val);
+    }
+
+    /// Read measured bus voltage (V) from `REG_PRESENT_BUS_VOLTAGE` (0x154).
+    pub fn present_bus_voltage(&self) -> f32 {
+        self.read_f32(REG_PRESENT_BUS_VOLTAGE)
+    }
+
+    /// Set measured bus voltage (V) in `REG_PRESENT_BUS_VOLTAGE` (0x154).
+    pub fn set_present_bus_voltage(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_BUS_VOLTAGE, val);
+    }
+
+    /// Read measured stage/MCU temperature (deg C) from `REG_PRESENT_TEMPERATURE` (0x142).
+    pub fn present_temperature(&self) -> f32 {
+        self.read_u16(REG_PRESENT_TEMPERATURE) as f32
+    }
+
+    /// Set measured stage/MCU temperature (deg C) in `REG_PRESENT_TEMPERATURE` (0x142).
+    pub fn set_present_temperature(&mut self, val: f32) {
+        self.write_u16(REG_PRESENT_TEMPERATURE, val as u16);
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-zone thermal accessors
+    // -----------------------------------------------------------------------
+
+    /// Read the MOSFET zone temperature (whole deg C) from alias `0x142`.
+    pub fn present_temp_mosfet(&self) -> f32 {
+        self.read_u16(REG_PRESENT_TEMP_MOSFET) as f32
+    }
+
+    /// Write the MOSFET zone temperature to alias `0x142` (whole deg C).
+    pub fn set_present_temp_mosfet(&mut self, val: f32) {
+        self.write_u16(REG_PRESENT_TEMP_MOSFET, val as u16);
+    }
+
+    /// Read MCU silicon temperature (deg C) from `REG_PRESENT_TEMP_MCU` (`0x16A`).
+    ///
+    /// Returns `f32::NAN` on a freshly initialized table until a sensor is fitted.
+    pub fn present_temp_mcu(&self) -> f32 {
+        self.read_f32(REG_PRESENT_TEMP_MCU)
+    }
+
+    /// Write MCU silicon temperature (deg C) to `REG_PRESENT_TEMP_MCU` (`0x16A`).
+    pub fn set_present_temp_mcu(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_TEMP_MCU, val);
+    }
+
+    /// Read motor winding temperature (deg C) from `REG_PRESENT_TEMP_MOTOR` (`0x16E`).
+    ///
+    /// Returns `f32::NAN` on a freshly initialized table until a sensor is fitted.
+    pub fn present_temp_motor(&self) -> f32 {
+        self.read_f32(REG_PRESENT_TEMP_MOTOR)
+    }
+
+    /// Write motor winding temperature (deg C) to `REG_PRESENT_TEMP_MOTOR` (`0x16E`).
+    pub fn set_present_temp_motor(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_TEMP_MOTOR, val);
+    }
+
+    /// Read the MOSFET thermal limit (deg C) from alias `REG_TEMPERATURE_LIMIT` (`0x100`).
+    pub fn temp_limit_mosfet(&self) -> f32 {
+        self.read_f32(REG_TEMP_LIMIT_MOSFET)
+    }
+
+    /// Write the MOSFET thermal limit (deg C) to alias `REG_TEMPERATURE_LIMIT` (`0x100`).
+    pub fn set_temp_limit_mosfet(&mut self, val: f32) {
+        self.write_f32(REG_TEMP_LIMIT_MOSFET, val);
+    }
+
+    /// Read the MCU thermal limit (deg C) from `REG_TEMP_LIMIT_MCU` (`0x172`).
+    pub fn temp_limit_mcu(&self) -> f32 {
+        self.read_f32(REG_TEMP_LIMIT_MCU)
+    }
+
+    /// Write the MCU thermal limit (deg C) to `REG_TEMP_LIMIT_MCU` (`0x172`).
+    pub fn set_temp_limit_mcu(&mut self, val: f32) {
+        self.write_f32(REG_TEMP_LIMIT_MCU, val);
+    }
+
+    /// Read the motor winding thermal limit (deg C) from `REG_TEMP_LIMIT_MOTOR` (`0x176`).
+    pub fn temp_limit_motor(&self) -> f32 {
+        self.read_f32(REG_TEMP_LIMIT_MOTOR)
+    }
+
+    /// Write the motor winding thermal limit (deg C) to `REG_TEMP_LIMIT_MOTOR` (`0x176`).
+    pub fn set_temp_limit_motor(&mut self, val: f32) {
+        self.write_f32(REG_TEMP_LIMIT_MOTOR, val);
+    }
+
+    // -----------------------------------------------------------------------
+    // Hardware capability bitmask (read-only to the bus, published by firmware)
+    // -----------------------------------------------------------------------
+
+    /// Read the equipped-peripheral bitmask from `REG_HARDWARE_CAPABILITIES` (`0x1F8`).
+    pub fn hardware_capabilities(&self) -> u32 {
+        self.read_u32(REG_HARDWARE_CAPABILITIES)
+    }
+
+    /// Publish the equipped-peripheral bitmask to `REG_HARDWARE_CAPABILITIES` (`0x1F8`).
+    ///
+    /// Bus writes are rejected because the register is read-only in every
+    /// protocol profile; only firmware calls this method.
+    pub fn set_hardware_capabilities(&mut self, mask: u32) {
+        self.write_u32(REG_HARDWARE_CAPABILITIES, mask);
+    }
+
+    /// Test one capability bit without allocating.
+    pub fn has_capability(&self, bit: u32) -> bool {
+        self.hardware_capabilities() & bit != 0
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime Sensor & Bus Configuration (EEPROM Area 0x54..0x5A)
+    // -----------------------------------------------------------------------
+
+    /// Read the configured sensor bus frequency in Hz (`REG_SENSOR_BUS_FREQ_HZ`).
+    pub fn sensor_bus_freq_hz(&self) -> u32 {
+        self.read_u32(REG_SENSOR_BUS_FREQ_HZ)
+    }
+
+    /// Set the configured sensor bus frequency in Hz (`REG_SENSOR_BUS_FREQ_HZ`).
+    pub fn set_sensor_bus_freq_hz(&mut self, hz: u32) {
+        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, hz);
+    }
+
+    /// Read the configured PWM switching frequency in Hz (`REG_PWM_FREQUENCY_HZ`).
+    ///
+    /// Returns [`DEFAULT_PWM_FREQUENCY_HZ`] if uninitialized (`0`), clamped to
+    /// [`MIN_PWM_FREQUENCY_HZ`]..=[`MAX_PWM_FREQUENCY_HZ`].
+    pub fn pwm_frequency_hz(&self) -> u32 {
+        let raw = self.read_u32(REG_PWM_FREQUENCY_HZ);
+        if raw == 0 {
+            DEFAULT_PWM_FREQUENCY_HZ
+        } else {
+            raw.clamp(MIN_PWM_FREQUENCY_HZ, MAX_PWM_FREQUENCY_HZ)
+        }
+    }
+
+    /// Set the configured PWM switching frequency in Hz (`REG_PWM_FREQUENCY_HZ`).
+    ///
+    /// Only permitted while disarmed (`REG_TORQUE_ENABLE == 0`). Returns `true`
+    /// if updated, or `false` if rejected because torque is enabled.
+    pub fn set_pwm_frequency_hz(&mut self, hz: u32) -> bool {
+        if self.read_u8(REG_TORQUE_ENABLE) != 0 {
+            return false;
+        }
+        let clamped = hz.clamp(MIN_PWM_FREQUENCY_HZ, MAX_PWM_FREQUENCY_HZ);
+        self.write_u32(REG_PWM_FREQUENCY_HZ, clamped);
+        true
+    }
+
+    /// Read the configured sensor range selector (`0` = Low, `1` = High).
+    pub fn sensor_range(&self) -> u8 {
+        self.read_u8(REG_SENSOR_RANGE)
+    }
+
+    /// Set the configured sensor range selector (`0` = Low, `1` = High).
+    pub fn set_sensor_range(&mut self, range: u8) {
+        self.write_u8(REG_SENSOR_RANGE, range);
+    }
+
+    /// Read the configured sensor averaging index (`0..=5`).
+    pub fn sensor_averaging(&self) -> u8 {
+        self.read_u8(REG_SENSOR_AVERAGING)
+    }
+
+    /// Set the configured sensor averaging index (`0..=5`).
+    pub fn set_sensor_averaging(&mut self, avg: u8) {
+        self.write_u8(REG_SENSOR_AVERAGING, avg);
+    }
+
+    /// Return whether sensor frame CRC verification is enabled.
+    pub fn sensor_crc_enable(&self) -> bool {
+        self.read_u8(REG_SENSOR_CRC_ENABLE) != 0
+    }
+
+    /// Enable or disable sensor frame CRC verification.
+    pub fn set_sensor_crc_enable(&mut self, enable: bool) {
+        self.write_u8(REG_SENSOR_CRC_ENABLE, if enable { 1 } else { 0 });
+    }
+
+    // -----------------------------------------------------------------------
+    // Extended 32-bit error flags (shadow register at 0x1D8)
+    // -----------------------------------------------------------------------
+
+    /// Read the extended 32-bit error word at `REG_HARDWARE_ERROR_STATUS_EXT` (`0x1D8`).
+    pub fn hardware_error_status_ext(&self) -> u32 {
+        self.read_u32(REG_HARDWARE_ERROR_STATUS_EXT)
+    }
+
+    /// Write the extended error word. Firmware-only; the register is RO on the bus.
+    pub fn set_hardware_error_status_ext(&mut self, status: u32) {
+        self.write_u32(REG_HARDWARE_ERROR_STATUS_EXT, status);
+    }
+
+    /// Latch one extended error bit (bits 16..20; see [`error_flags_ext`]).
+    pub fn set_error_flag_ext(&mut self, flag: u32) {
+        let cur = self.hardware_error_status_ext();
+        self.set_hardware_error_status_ext(cur | flag);
+    }
+
+    /// Clear one extended error bit.
+    pub fn clear_error_flag_ext(&mut self, flag: u32) {
+        let cur = self.hardware_error_status_ext();
+        self.set_hardware_error_status_ext(cur & !flag);
+    }
+
+    // -----------------------------------------------------------------------
+    // Electrical power & energy telemetry
+    // -----------------------------------------------------------------------
+
+    /// Read measured DC bus current (A) from `0x180`; `NAN` when unequipped.
+    pub fn present_bus_current(&self) -> f32 {
+        self.read_f32(REG_PRESENT_BUS_CURRENT)
+    }
+    /// Write measured DC bus current (A) to `0x180`.
+    pub fn set_present_bus_current(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_BUS_CURRENT, val);
+    }
+
+    /// Read measured DC bus power (W) from `0x184`; `NAN` when unequipped.
+    pub fn present_bus_power(&self) -> f32 {
+        self.read_f32(REG_PRESENT_BUS_POWER)
+    }
+    /// Write measured DC bus power (W) to `0x184`.
+    pub fn set_present_bus_power(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_BUS_POWER, val);
+    }
+
+    /// Read accumulated energy (W·h) from `0x188`; `NAN` when unequipped.
+    pub fn accumulated_energy(&self) -> f32 {
+        self.read_f32(REG_ACCUMULATED_ENERGY)
+    }
+    /// Write accumulated energy (W·h) to `0x188`.
+    pub fn set_accumulated_energy(&mut self, val: f32) {
+        self.write_f32(REG_ACCUMULATED_ENERGY, val);
+    }
+
+    /// Integrate one power sample into [`REG_ACCUMULATED_ENERGY`].
+    ///
+    /// `power_w` may be negative (regeneration); the stored watt-hours value
+    /// is clamped to be non-negative. A previously-unequipped (`NAN`) channel
+    /// starts from zero on the first call. Regenerative samples reduce the
+    /// stored total but never below zero.
+    pub fn accumulate_energy(&mut self, power_w: f32, dt_s: f32) {
+        if dt_s <= 0.0 || power_w.is_nan() || dt_s.is_nan() {
+            return;
+        }
+        let prev = self.accumulated_energy();
+        let base = if prev.is_nan() { 0.0 } else { prev };
+        let delta_wh = power_w * dt_s / 3600.0;
+        let next = base + delta_wh;
+        self.set_accumulated_energy(if next < 0.0 { 0.0 } else { next });
+    }
+
+    /// Read measured FOC quadrature current Iq (A) from `0x18C`.
+    pub fn foc_iq_measured(&self) -> f32 {
+        self.read_f32(REG_FOC_IQ_MEASURED)
+    }
+    /// Write measured FOC quadrature current Iq (A) to `0x18C`.
+    pub fn set_foc_iq_measured(&mut self, val: f32) {
+        self.write_f32(REG_FOC_IQ_MEASURED, val);
+    }
+
+    /// Read measured FOC direct current Id (A) from `0x190`.
+    pub fn foc_id_measured(&self) -> f32 {
+        self.read_f32(REG_FOC_ID_MEASURED)
+    }
+    /// Write measured FOC direct current Id (A) to `0x190`.
+    pub fn set_foc_id_measured(&mut self, val: f32) {
+        self.write_f32(REG_FOC_ID_MEASURED, val);
+    }
+
+    /// Read SVPWM modulation index from `0x194`.
+    pub fn modulation_index(&self) -> f32 {
+        self.read_f32(REG_MODULATION_INDEX)
+    }
+    /// Write SVPWM modulation index to `0x194`.
+    pub fn set_modulation_index(&mut self, val: f32) {
+        self.write_f32(REG_MODULATION_INDEX, val);
+    }
+
+    /// Read brake chopper duty cycle from `0x198` (0..255).
+    pub fn brake_chopper_duty(&self) -> u8 {
+        self.read_u8(REG_BRAKE_CHOPPER_DUTY)
+    }
+    /// Write brake chopper duty cycle to `0x198` (0..255).
+    pub fn set_brake_chopper_duty(&mut self, val: u8) {
+        self.write_u8(REG_BRAKE_CHOPPER_DUTY, val);
+    }
+
+    // -----------------------------------------------------------------------
+    // Robotics dynamics & virtual impedance
+    // -----------------------------------------------------------------------
+
+    /// Read estimated shaft torque (N·m) from `0x19C`; `NAN` when unequipped.
+    pub fn present_torque(&self) -> f32 {
+        self.read_f32(REG_PRESENT_TORQUE)
+    }
+    /// Write estimated shaft torque (N·m) to `0x19C`.
+    pub fn set_present_torque(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_TORQUE, val);
+    }
+
+    /// Read estimated shaft acceleration (rad/s²) from `0x1A0`.
+    pub fn present_acceleration(&self) -> f32 {
+        self.read_f32(REG_PRESENT_ACCELERATION)
+    }
+    /// Write estimated shaft acceleration (rad/s²) to `0x1A0`.
+    pub fn set_present_acceleration(&mut self, val: f32) {
+        self.write_f32(REG_PRESENT_ACCELERATION, val);
+    }
+
+    /// Read goal-minus-present tracking error (rad) from `0x1A4`.
+    pub fn tracking_error(&self) -> f32 {
+        self.read_f32(REG_TRACKING_ERROR)
+    }
+    /// Write tracking error (rad) to `0x1A4`.
+    pub fn set_tracking_error(&mut self, val: f32) {
+        self.write_f32(REG_TRACKING_ERROR, val);
+    }
+
+    /// Read dual-encoder gear deflection (rad) from `0x1A8`.
+    ///
+    /// Defined as $\theta_{\text{rotor}}/R - \theta_{\text{horn}}$ where $R$
+    /// is the gear ratio. `NAN` when no second encoder is fitted.
+    pub fn gear_deflection(&self) -> f32 {
+        self.read_f32(REG_GEAR_DEFLECTION)
+    }
+    /// Write dual-encoder gear deflection (rad) to `0x1A8`.
+    pub fn set_gear_deflection(&mut self, val: f32) {
+        self.write_f32(REG_GEAR_DEFLECTION, val);
+    }
+
+    /// Read inverse-dynamics torque feedforward (N·m) from `0x1AC`.
+    pub fn goal_torque_ff(&self) -> f32 {
+        self.read_f32(REG_GOAL_TORQUE_FF)
+    }
+    /// Write inverse-dynamics torque feedforward (N·m) to `0x1AC`.
+    ///
+    /// Firmware adds this value to the current-loop setpoint. `NAN` disables
+    /// feedforward injection.
+    pub fn set_goal_torque_ff(&mut self, val: f32) {
+        self.write_f32(REG_GOAL_TORQUE_FF, val);
+    }
+
+    /// Read virtual joint stiffness (N·m/rad) from `0x1B0`.
+    pub fn impedance_kp(&self) -> f32 {
+        self.read_f32(REG_IMPEDANCE_KP)
+    }
+    /// Write virtual joint stiffness (N·m/rad) to `0x1B0`.
+    pub fn set_impedance_kp(&mut self, val: f32) {
+        self.write_f32(REG_IMPEDANCE_KP, val);
+    }
+
+    /// Read virtual joint damping (N·m·s/rad) from `0x1B4`.
+    pub fn impedance_kd(&self) -> f32 {
+        self.read_f32(REG_IMPEDANCE_KD)
+    }
+    /// Write virtual joint damping (N·m·s/rad) to `0x1B4`.
+    pub fn set_impedance_kd(&mut self, val: f32) {
+        self.write_f32(REG_IMPEDANCE_KD, val);
+    }
+
+    // -----------------------------------------------------------------------
+    // Sensor integrity diagnostics
+    // -----------------------------------------------------------------------
+
+    /// Read magnetic field magnitude (mT) from `0x1B8`; `NAN` when unequipped.
+    pub fn mag_field_magnitude(&self) -> f32 {
+        self.read_f32(REG_MAG_FIELD_MAGNITUDE)
+    }
+    /// Write magnetic field magnitude (mT) to `0x1B8`.
+    pub fn set_mag_field_magnitude(&mut self, val: f32) {
+        self.write_f32(REG_MAG_FIELD_MAGNITUDE, val);
+    }
+
+    /// Read magnetic sensor status flags from `0x1BC`.
+    pub fn mag_status_flags(&self) -> u8 {
+        self.read_u8(REG_MAG_STATUS_FLAGS)
+    }
+    /// Write magnetic sensor status flags to `0x1BC`.
+    pub fn set_mag_status_flags(&mut self, val: u8) {
+        self.write_u8(REG_MAG_STATUS_FLAGS, val);
+    }
+
+    /// Read cumulative sensor CRC error count from `0x1BE`.
+    pub fn sensor_crc_errors(&self) -> u16 {
+        self.read_u16(REG_SENSOR_CRC_ERRORS)
+    }
+    /// Write cumulative sensor CRC error count to `0x1BE`.
+    pub fn set_sensor_crc_errors(&mut self, val: u16) {
+        self.write_u16(REG_SENSOR_CRC_ERRORS, val);
+    }
+
+    /// Increment the sensor CRC error counter, saturating at `u16::MAX`.
+    pub fn record_crc_error(&mut self) {
+        let n = self.sensor_crc_errors();
+        self.set_sensor_crc_errors(n.saturating_add(1));
+    }
+
+    /// Publish a magnetic-field fault: set the status bit and the extended flag.
+    pub fn set_magnet_fault(&mut self, status_bit: u8) {
+        self.set_mag_status_flags(self.mag_status_flags() | status_bit);
+        self.set_error_flag_ext(error_flags_ext::MAGNET_FAULT);
+    }
+
+    // -----------------------------------------------------------------------
+    // Safety communication watchdog (Control Table policy, not a transport feature)
+    // -----------------------------------------------------------------------
+
+    /// Read watchdog timeout in milliseconds from `0x1C0` (`0` disables).
+    pub fn watchdog_timeout_ms(&self) -> u16 {
+        self.read_u16(REG_WATCHDOG_TIMEOUT_MS)
+    }
+    /// Configure watchdog timeout in milliseconds at `0x1C0` (`0` disables).
+    pub fn set_watchdog_timeout_ms(&mut self, val: u16) {
+        self.write_u16(REG_WATCHDOG_TIMEOUT_MS, val);
+    }
+
+    /// Read watchdog remaining time in milliseconds from `0x1C2`.
+    pub fn watchdog_time_left_ms(&self) -> u16 {
+        self.read_u16(REG_WATCHDOG_TIME_LEFT_MS)
+    }
+    /// Write watchdog remaining time in milliseconds to `0x1C2` (firmware-side).
+    pub fn set_watchdog_time_left_ms(&mut self, val: u16) {
+        self.write_u16(REG_WATCHDOG_TIME_LEFT_MS, val);
+    }
+
+    /// Re-arm the watchdog with the full configured timeout (bus keepalive).
+    pub fn feed_watchdog(&mut self) {
+        self.set_watchdog_time_left_ms(self.watchdog_timeout_ms());
+    }
+
+    /// Advance the watchdog by `dt_ms` and disarm on expiry.
+    ///
+    /// Returns `true` when the countdown reached zero during this tick and
+    /// [`REG_TORQUE_ENABLE`] was cleared and [`error_flags_ext::BUS_WATCHDOG`]
+    /// was latched. A configured timeout of `0` disables the watchdog.
+    pub fn tick_watchdog(&mut self, dt_ms: u16) -> bool {
+        let timeout = self.watchdog_timeout_ms();
+        if timeout == 0 {
+            return false;
+        }
+        let remaining = self.watchdog_time_left_ms().saturating_sub(dt_ms);
+        self.set_watchdog_time_left_ms(remaining);
+        if remaining == 0 {
+            self.set_torque_enable(false);
+            self.set_error_flag_ext(error_flags_ext::BUS_WATCHDOG);
+            true
+        } else {
+            false
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Trajectory state & position deadband
+    // -----------------------------------------------------------------------
+
+    /// Read trajectory generator status from `0x1C4`.
+    pub fn trajectory_status(&self) -> u8 {
+        self.read_u8(REG_TRAJECTORY_STATUS)
+    }
+    /// Write trajectory generator status to `0x1C4`.
+    pub fn set_trajectory_status(&mut self, val: u8) {
+        self.write_u8(REG_TRAJECTORY_STATUS, val);
+    }
+
+    /// Read in-position indicator from `0x1C8`; `NAN` when unequipped.
+    pub fn in_position_band(&self) -> f32 {
+        self.read_f32(REG_IN_POSITION_BAND)
+    }
+    /// Write in-position indicator to `0x1C8`.
+    pub fn set_in_position_band(&mut self, val: f32) {
+        self.write_f32(REG_IN_POSITION_BAND, val);
+    }
+
+    /// Read position deadband half-width (rad) from `0x1CC`.
+    pub fn position_deadband(&self) -> f32 {
+        self.read_f32(REG_POSITION_DEADBAND)
+    }
+    /// Write position deadband half-width (rad) to `0x1CC`.
+    pub fn set_position_deadband(&mut self, val: f32) {
+        self.write_f32(REG_POSITION_DEADBAND, val);
+    }
+
+    /// Recompute [`REG_TRACKING_ERROR`] and [`REG_IN_POSITION_BAND`].
+    ///
+    /// `deadband` overrides the stored [`REG_POSITION_DEADBAND`] when it is
+    /// non-negative; pass a negative value to use the stored register.
+    pub fn update_tracking(&mut self, goal: f32, present: f32, deadband: f32) {
+        let error = goal - present;
+        self.set_tracking_error(error);
+        let band = if deadband < 0.0 {
+            self.position_deadband()
+        } else {
+            deadband
+        };
+        if band.is_nan() {
+            self.set_in_position_band(f32::NAN);
+        } else {
+            let inside = libm::fabsf(error) <= band;
+            self.set_in_position_band(if inside { 1.0 } else { 0.0 });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // RTOS / execution profiling
+    // -----------------------------------------------------------------------
+
+    /// Read latest control-loop execution time (µs) from `0x1D0`.
+    pub fn loop_time_us(&self) -> u16 {
+        self.read_u16(REG_LOOP_TIME_US)
+    }
+    /// Write latest control-loop execution time (µs) to `0x1D0`.
+    pub fn set_loop_time_us(&mut self, val: u16) {
+        self.write_u16(REG_LOOP_TIME_US, val);
+    }
+
+    /// Read maximum observed loop jitter (µs) from `0x1D2`.
+    pub fn max_loop_jitter_us(&self) -> u16 {
+        self.read_u16(REG_MAX_LOOP_JITTER_US)
+    }
+    /// Write maximum observed loop jitter (µs) to `0x1D2`.
+    pub fn set_max_loop_jitter_us(&mut self, val: u16) {
+        self.write_u16(REG_MAX_LOOP_JITTER_US, val);
+    }
+
+    /// Read RTOS CPU load percentage from `0x1D4`.
+    pub fn cpu_load_pct(&self) -> u8 {
+        self.read_u8(REG_CPU_LOAD_PCT)
+    }
+    /// Write RTOS CPU load percentage to `0x1D4` (clamped to 0..100).
+    pub fn set_cpu_load_pct(&mut self, val: u8) {
+        self.write_u8(REG_CPU_LOAD_PCT, val.min(100));
+    }
+
+    // -----------------------------------------------------------------------
+    // Lifecycle odometer & bounded fault-history FIFO
+    // -----------------------------------------------------------------------
+
+    /// Read lifetime operating hours from `0x1DC`; `NAN` when unequipped.
+    pub fn total_operating_hours(&self) -> f32 {
+        self.read_f32(REG_TOTAL_OPERATING_HOURS)
+    }
+    /// Write lifetime operating hours to `0x1DC`.
+    pub fn set_total_operating_hours(&mut self, val: f32) {
+        self.write_f32(REG_TOTAL_OPERATING_HOURS, val);
+    }
+
+    /// Read lifetime shaft revolutions from `0x1E0` (f64); `NAN` when unequipped.
+    pub fn total_revolutions(&self) -> f64 {
+        self.read_f64(REG_TOTAL_REVOLUTIONS)
+    }
+    /// Write lifetime shaft revolutions to `0x1E0` (f64).
+    pub fn set_total_revolutions(&mut self, val: f64) {
+        self.write_f64(REG_TOTAL_REVOLUTIONS, val);
+    }
+
+    /// Increment the operating-hours odometer by `dt_s` seconds.
+    pub fn accumulate_operating_hours(&mut self, dt_s: f32) {
+        if dt_s <= 0.0 || dt_s.is_nan() {
+            return;
+        }
+        let prev = self.total_operating_hours();
+        let base = if prev.is_nan() { 0.0 } else { prev };
+        self.set_total_operating_hours(base + dt_s / 3600.0);
+    }
+
+    /// Add `revolutions` (signed) to the 64-bit revolutions odometer.
+    pub fn accumulate_revolutions(&mut self, revolutions: f64) {
+        let prev = self.total_revolutions();
+        let base = if prev.is_nan() { 0.0 } else { prev };
+        self.set_total_revolutions(base + revolutions);
+    }
+
+    /// Decode fault-history slot `index` (0..4) from `0x1E8..0x1F8`.
+    pub fn fault_record(&self, index: usize) -> Option<FaultRecord> {
+        if index >= FAULT_HISTORY_SLOTS {
+            return None;
+        }
+        let start = REG_FAULT_HISTORY + index * FAULT_RECORD_SIZE;
+        let mut bytes = [0u8; FAULT_RECORD_SIZE];
+        bytes.copy_from_slice(&self.bytes[start..start + FAULT_RECORD_SIZE]);
+        Some(FaultRecord::from_bytes(bytes))
+    }
+
+    /// Index of the FIFO slot that would be overwritten by the next fault.
+    ///
+    /// Empty slots (code `0`) are used first in ascending order; when all four
+    /// slots are occupied, the record with the smallest timestamp is oldest.
+    pub fn fault_history_head(&self) -> usize {
+        let mut head = 0;
+        let mut best_time = u16::MAX;
+        for i in 0..FAULT_HISTORY_SLOTS {
+            let rec = match self.fault_record(i) {
+                Some(r) => r,
+                None => break,
+            };
+            if rec.code == 0 {
+                return i;
+            }
+            if rec.timestamp_ms < best_time {
+                best_time = rec.timestamp_ms;
+                head = i;
+            }
+        }
+        head
+    }
+
+    /// Push a fault record into the bounded FIFO.
+    ///
+    /// The oldest record is overwritten once all four slots are full. No byte
+    /// outside `0x1E8..0x1F8` is modified.
+    pub fn push_fault_record(&mut self, record: FaultRecord) {
+        let index = self.fault_history_head();
+        let start = REG_FAULT_HISTORY + index * FAULT_RECORD_SIZE;
+        let bytes = record.to_bytes();
+        self.bytes[start..start + FAULT_RECORD_SIZE].copy_from_slice(&bytes);
+    }
+}

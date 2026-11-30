@@ -22,7 +22,7 @@
 //!   ([`Sensor::get_sensor_angle`]) and provides default
 //!   implementations of the seven derived methods. The trait is
 //!   generic over the clock type `C: Clock` (see
-//!   `barefoc::common::time::Clock`) so that the `update` and
+//!   `barefoc_core::common::time::Clock`) so that the `update` and
 //!   `init` default methods can take a `&C` without an extra vtable
 //!   hop in the FOC hot loop — see `PORTING_GUIDELINES.md` §4
 //!   Pattern 1.
@@ -35,7 +35,7 @@
 //! ## Concrete sensors
 //!
 //! Concrete sensor implementations (encoder, hall, magnetic-I2C,
-//! magnetic-SPI, …) live in `barefoc::sensors::*` and are
+//! magnetic-SPI, …) live in `barefoc_core::sensors::*` and are
 //! ported in phase 5. They embed a `SensorBase` field and implement
 //! the [`Sensor`] trait, supplying at minimum
 //! [`Sensor::get_sensor_angle`].

@@ -2,7 +2,7 @@
 //!
 //! Replaces the Arduino global `micros()` (and `_micros()` in
 //! [`time_utils.h`](source/Arduino-FOC/src/common/time_utils.h)) with a
-//! trait. The trait lives in `barefoc::common::time::Clock`; the
+//! trait. The trait lives in `barefoc_core::common::time::Clock`; the
 //! implementations are feature-gated per platform
 //! (`PORTING_GUIDELINES.md` §9) and are out of scope for this crate
 //! until phase 8.
@@ -66,7 +66,7 @@
 /// # Example
 ///
 /// ```ignore
-/// use barefoc::common::time::Clock;
+/// use barefoc_core::common::time::Clock;
 ///
 /// struct MyClock;
 /// impl Clock for MyClock {

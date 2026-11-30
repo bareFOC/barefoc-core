@@ -1,0 +1,1032 @@
+use super::*;
+
+
+    #[test]
+    fn test_control_table_size_and_partitions() {
+        let table = ControlTable::new();
+        assert_eq!(table.as_bytes().len(), 512);
+        assert_eq!(table.eeprom_bytes().len(), 224);
+        assert_eq!(table.ram_bytes().len(), 288);
+        assert_eq!(CONTROL_TABLE_SIZE, 0x200);
+        assert_eq!(EEPROM_AREA_SIZE + RAM_AREA_SIZE, CONTROL_TABLE_SIZE);
+    }
+
+    #[test]
+    fn test_board_identity_accessors() {
+        let mut table = ControlTable::new();
+        // Hardware UID
+        let uid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C];
+        table.set_hardware_uid(&uid);
+        assert_eq!(table.hardware_uid(), &uid);
+
+        // Board node id
+        assert_eq!(table.board_node_id(), 0x40);
+        table.set_board_node_id(0x42);
+        assert_eq!(table.board_node_id(), 0x42);
+        assert_eq!(table.node_id(), 0x42);
+
+        // Board name
+        table.set_board_name("wrist_node");
+        assert_eq!(table.board_name(), "wrist_node");
+        // Test null padding and truncation beyond 15 bytes
+        table.set_board_name("a_very_long_board_name_exceeding_15");
+        assert_eq!(table.board_name().len(), 15);
+        assert_eq!(table.board_name(), &"a_very_long_board_name_exceeding_15"[..15]);
+    }
+
+    #[test]
+    fn test_joint_identity_accessors_and_bounds() {
+        let mut table = ControlTable::new();
+        // Defaults
+        assert_eq!(table.joint_addr(0), 0);
+        assert_eq!(table.joint_addr(1), 1);
+        assert_eq!(table.joint_addr(2), 2);
+        assert_eq!(table.joint_addr(3), 3);
+        assert_eq!(table.joint_name(0), "");
+
+        // Set joint addr and bounds clamping to 0-127
+        table.set_joint_addr(0, 5);
+        assert_eq!(table.joint_addr(0), 5);
+        table.set_joint_addr(1, 200); // Exceeds 127
+        assert_eq!(table.joint_addr(1), 127);
+
+        // Joint naming and null padding
+        table.set_joint_name(0, "wrist_pitch");
+        assert_eq!(table.joint_name(0), "wrist_pitch");
+        table.set_joint_name(1, "wrist_yaw");
+        assert_eq!(table.joint_name(1), "wrist_yaw");
+
+        // Out of bounds joint index
+        assert_eq!(table.joint_addr(4), 0);
+        assert_eq!(table.joint_name(4), "");
+        table.set_joint_addr(4, 10); // No-op
+        table.set_joint_name(4, "invalid"); // No-op
+    }
+
+    #[test]
+    fn test_control_table_factory_defaults_identity() {
+        let mut table = ControlTable::empty();
+        table.set_board_name("custom");
+        table.set_joint_addr(0, 50);
+        table.set_joint_name(0, "test_joint");
+        table.load_factory_defaults();
+        assert_eq!(table.board_node_id(), 0x40);
+        assert_eq!(table.board_name(), "");
+        assert_eq!(table.joint_addr(0), 0);
+        assert_eq!(table.joint_addr(1), 1);
+        assert_eq!(table.joint_addr(2), 2);
+        assert_eq!(table.joint_addr(3), 3);
+        assert_eq!(table.joint_name(0), "");
+    }
+
+    #[test]
+    fn test_flash_persistence_eeprom_roundtrip() {
+        let mut table = ControlTable::new();
+        let uid = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        table.set_hardware_uid(&uid);
+        table.set_board_name("wrist_node");
+        table.set_joint_addr(0, 5);
+        table.set_joint_name(0, "wrist_pitch");
+        table.set_joint_addr(1, 6);
+        table.set_joint_name(1, "wrist_yaw");
+
+        let saved_eeprom = *table.eeprom_bytes();
+
+        let mut restored = ControlTable::empty();
+        restored.eeprom_bytes_mut().copy_from_slice(&saved_eeprom);
+
+        assert_eq!(restored.hardware_uid(), &uid);
+        assert_eq!(restored.board_name(), "wrist_node");
+        assert_eq!(restored.joint_addr(0), 5);
+        assert_eq!(restored.joint_name(0), "wrist_pitch");
+        assert_eq!(restored.joint_addr(1), 6);
+        assert_eq!(restored.joint_name(1), "wrist_yaw");
+    }
+
+    #[test]
+    fn test_default_values_and_mode_switching() {
+        let mut table = ControlTable::new();
+        assert_eq!(table.node_id(), 0x40);
+        assert_eq!(table.operating_mode(), OperatingMode::Position);
+
+        // Switch mode at runtime
+        table.set_operating_mode(OperatingMode::MultiTurnPosition);
+        assert_eq!(table.operating_mode(), OperatingMode::MultiTurnPosition);
+        assert_eq!(table.read_u8(REG_OPERATING_MODE), 3);
+
+        // Topology preset
+        assert_eq!(table.topology_preset(), TopologyPreset::Independent4x1Dof);
+        table.set_topology_preset(TopologyPreset::Differential2x2Dof);
+        assert_eq!(table.topology_preset(), TopologyPreset::Differential2x2Dof);
+    }
+
+    #[test]
+    fn test_serialization_roundtrip() {
+        let mut table = ControlTable::new();
+        table.write_f32(REG_GOAL_POSITION, 1.2345);
+        table.write_f32(REG_GOAL_VELOCITY, -10.5);
+        table.write_u16(REG_HARDWARE_ERROR_STATUS, 0x1234);
+
+        assert_eq!(table.read_f32(REG_GOAL_POSITION), 1.2345);
+        assert_eq!(table.read_f32(REG_GOAL_VELOCITY), -10.5);
+        assert_eq!(table.hardware_error_status(), 0x1234);
+    }
+
+    #[test]
+    fn test_limits_clamping() {
+        let mut table = ControlTable::new();
+        table.write_f32(REG_MIN_POSITION_LIMIT, -1.0);
+        table.write_f32(REG_MAX_POSITION_LIMIT, 2.0);
+        table.write_f32(REG_VELOCITY_LIMIT, 10.0);
+
+        // Within limits
+        table.set_goal_position(0.5);
+        table.enforce_limits();
+        assert_eq!(table.goal_position(), 0.5);
+
+        // Exceed max pos
+        table.set_goal_position(3.0);
+        table.enforce_limits();
+        assert_eq!(table.goal_position(), 2.0);
+        assert_ne!(table.hardware_error_status() & error_flags::POSITION_LIMIT, 0);
+
+        // Exceed min pos
+        table.set_goal_position(-2.5);
+        table.enforce_limits();
+        assert_eq!(table.goal_position(), -1.0);
+
+        // Velocity clamping
+        table.set_goal_velocity(25.0);
+        table.enforce_limits();
+        assert_eq!(table.goal_velocity(), 10.0);
+        assert_ne!(table.hardware_error_status() & error_flags::VELOCITY_LIMIT, 0);
+    }
+
+    #[test]
+    fn test_error_evaluation_trips() {
+        let mut table = ControlTable::new();
+        table.set_torque_enable(true);
+        assert!(table.torque_enable());
+
+        // Nominal operating condition
+        table.evaluate_errors(0.5, 5.0, 45.0);
+        assert_eq!(table.hardware_error_status(), 0);
+        assert!(table.torque_enable());
+
+        // Overcurrent trip
+        table.evaluate_errors(2.0, 5.0, 45.0); // Limit is 1.5A
+        assert_ne!(table.hardware_error_status() & error_flags::OVERCURRENT, 0);
+        assert!(!table.torque_enable()); // Must disarm into Coast mode
+
+        // Overheating trip
+        table.set_torque_enable(true);
+        table.evaluate_errors(0.5, 5.0, 80.0); // Limit is 75C
+        assert_ne!(table.hardware_error_status() & error_flags::OVERHEAT, 0);
+        assert!(!table.torque_enable());
+
+        // Undervoltage flag
+        table.evaluate_errors(0.5, 2.5, 45.0); // Min bus is 3.0V
+        assert_ne!(table.hardware_error_status() & error_flags::UNDERVOLTAGE, 0);
+    }
+
+    #[test]
+    fn test_motor_bank_factory_defaults() {
+        let table = ControlTable::new();
+        for i in 0..4 {
+            assert!(table.motor_zero_electric_angle(i).is_nan());
+            assert_eq!(table.motor_sensor_direction(i), 0);
+            assert_eq!(table.motor_pole_pairs(i), 0);
+            assert_eq!(table.motor_phase_resistance(i), 0.0);
+            assert_eq!(table.motor_phase_inductance(i), 0.0);
+            assert_eq!(table.motor_kv_rating(i), 0.0);
+            assert_eq!(table.motor_sensor_type(i), 0);
+            assert_eq!(table.motor_voltage_align(i), 0.0);
+            assert_eq!(table.motor_homing_offset(i), 0.0);
+            assert_eq!(table.motor_current_offset_a(i), 0.0);
+        }
+    }
+
+    #[test]
+    fn test_motor_bank_accessors_and_bounds() {
+        let mut table = ControlTable::new();
+
+        // Write unique values to Motor 0..3 within 32-byte slot
+        for i in 0..4 {
+            let pp = (7 + i) as u16;
+            let r = 0.5 + (i as f32) * 0.2;
+            let l = 0.0001 * ((i + 1) as f32);
+            let kv = 1000.0 + (i as f32) * 200.0;
+            let zero = 1.0 + (i as f32) * 0.5;
+            let dir = if i % 2 == 0 { 1 } else { 255 };
+            let st = (i + 1) as u8;
+            let va = 3.0 + (i as f32) * 0.5;
+            let ho = -0.5 + (i as f32) * 0.1;
+            let ca = 0.01 * ((i + 1) as f32);
+
+            table.set_motor_pole_pairs(i, pp);
+            table.set_motor_phase_resistance(i, r);
+            table.set_motor_phase_inductance(i, l);
+            table.set_motor_kv_rating(i, kv);
+            table.set_motor_zero_electric_angle(i, zero);
+            table.set_motor_sensor_direction(i, dir);
+            table.set_motor_sensor_type(i, st);
+            table.set_motor_voltage_align(i, va);
+            table.set_motor_homing_offset(i, ho);
+            table.set_motor_current_offset_a(i, ca);
+        }
+
+        // Verify values and check slot isolation
+        for i in 0..4 {
+            let pp = (7 + i) as u16;
+            let r = 0.5 + (i as f32) * 0.2;
+            let l = 0.0001 * ((i + 1) as f32);
+            let kv = 1000.0 + (i as f32) * 200.0;
+            let zero = 1.0 + (i as f32) * 0.5;
+            let dir = if i % 2 == 0 { 1 } else { 255 };
+            let st = (i + 1) as u8;
+            let va = 3.0 + (i as f32) * 0.5;
+            let ho = -0.5 + (i as f32) * 0.1;
+            let ca = 0.01 * ((i + 1) as f32);
+
+            assert_eq!(table.motor_pole_pairs(i), pp);
+            assert!((table.motor_phase_resistance(i) - r).abs() < 1e-6);
+            assert!((table.motor_phase_inductance(i) - l).abs() < 1e-7);
+            assert!((table.motor_kv_rating(i) - kv).abs() < 1e-4);
+            assert!((table.motor_zero_electric_angle(i) - zero).abs() < 1e-6);
+            assert_eq!(table.motor_sensor_direction(i), dir);
+            assert_eq!(table.motor_sensor_type(i), st);
+            assert!((table.motor_voltage_align(i) - va).abs() < 1e-6);
+            assert!((table.motor_homing_offset(i) - ho).abs() < 1e-6);
+            assert!((table.motor_current_offset_a(i) - ca).abs() < 1e-6);
+        }
+
+        // Out of bounds checking (index 4 and 5)
+        assert_eq!(table.motor_pole_pairs(4), 0);
+        assert_eq!(table.motor_phase_resistance(4), 0.0);
+        assert_eq!(table.motor_phase_inductance(4), 0.0);
+        assert_eq!(table.motor_kv_rating(4), 0.0);
+        assert!(table.motor_zero_electric_angle(4).is_nan());
+        assert_eq!(table.motor_sensor_direction(4), 0);
+        assert_eq!(table.motor_sensor_type(4), 0);
+        assert_eq!(table.motor_voltage_align(4), 0.0);
+        assert_eq!(table.motor_homing_offset(4), 0.0);
+        assert_eq!(table.motor_current_offset_a(4), 0.0);
+        assert_eq!(table.motor_current_offset_b(4), 0.0);
+
+        // Out of bounds set is a safe no-op
+        table.set_motor_pole_pairs(4, 99);
+        table.set_motor_phase_resistance(4, 99.0);
+        table.set_motor_zero_electric_angle(4, 99.0);
+        table.set_motor_sensor_direction(4, 99);
+        assert_eq!(table.motor_pole_pairs(4), 0);
+    }
+
+    #[test]
+    fn test_motor_bank_nan_serialization() {
+        let mut table = ControlTable::new();
+
+        // Starts as NaN
+        assert!(table.motor_zero_electric_angle(0).is_nan());
+
+        // Set concrete value
+        table.set_motor_zero_electric_angle(0, 2.5);
+        assert_eq!(table.motor_zero_electric_angle(0), 2.5);
+
+        // Reset back to NaN
+        table.set_motor_zero_electric_angle(0, f32::NAN);
+        assert!(table.motor_zero_electric_angle(0).is_nan());
+    }
+
+    #[test]
+    fn test_motor_bank_eeprom_persistence_roundtrip() {
+        let mut table = ControlTable::new();
+        table.set_motor_pole_pairs(0, 14);
+        table.set_motor_phase_resistance(0, 0.35);
+        table.set_motor_zero_electric_angle(0, 1.57079);
+        table.set_motor_sensor_direction(0, 1);
+        table.set_motor_sensor_type(0, 2);
+
+        table.set_motor_pole_pairs(3, 7);
+        table.set_motor_phase_resistance(3, 1.2);
+        table.set_motor_zero_electric_angle(3, -2.1);
+        table.set_motor_sensor_direction(3, 255);
+
+        let saved = *table.eeprom_bytes();
+
+        let mut restored = ControlTable::empty();
+        restored.eeprom_bytes_mut().copy_from_slice(&saved);
+
+        assert_eq!(restored.motor_pole_pairs(0), 14);
+        assert!((restored.motor_phase_resistance(0) - 0.35).abs() < 1e-6);
+        assert!((restored.motor_zero_electric_angle(0) - 1.57079).abs() < 1e-5);
+        assert_eq!(restored.motor_sensor_direction(0), 1);
+        assert_eq!(restored.motor_sensor_type(0), 2);
+
+        assert_eq!(restored.motor_pole_pairs(3), 7);
+        assert!((restored.motor_phase_resistance(3) - 1.2).abs() < 1e-6);
+        assert!((restored.motor_zero_electric_angle(3) - -2.1).abs() < 1e-5);
+        assert_eq!(restored.motor_sensor_direction(3), 255);
+    }
+
+    #[test]
+    fn test_universal_control_table_extensions_and_bootloader_tokens() {
+        // 1. Verify register offset assignments
+        assert_eq!(REG_NODE_ID, 0x06);
+        assert_eq!(NODE_ID, 0x06);
+        assert_eq!(ControlTable::NODE_ID, 0x06);
+
+        assert_eq!(REG_CMD_REBOOT_BOOTLOADER, 0x0B);
+        assert_eq!(ControlTable::CMD_REBOOT_BOOTLOADER, 0x0B);
+
+        assert_eq!(REG_CMD_RUN_CALIBRATION, 0x0C);
+        assert_eq!(ControlTable::CMD_RUN_CALIBRATION, 0x0C);
+
+        assert_eq!(REG_CALIBRATION_VOLTAGE, 0x24);
+        assert_eq!(ControlTable::CALIBRATION_VOLTAGE, 0x24);
+
+        assert_eq!(REG_CALIBRATION_VALID, 0x25);
+        assert_eq!(ControlTable::CALIBRATION_VALID, 0x25);
+
+        assert_eq!(REG_KP_VELOCITY, 0x48);
+        assert_eq!(ControlTable::KP_VELOCITY, 0x48);
+
+        // 2. Default values
+        let mut table = ControlTable::new();
+        assert_eq!(table.node_id(), 0x40);
+        assert_eq!(table.read_u8(REG_NODE_ID), 0x40);
+        assert_eq!(table.calibration_voltage(), 1.5);
+        assert!(!table.is_calibration_valid());
+        assert!(!table.is_reboot_bootloader_requested());
+        assert!(!table.is_calibration_requested());
+
+        // 3. Node ID modification
+        table.set_node_id(0x28);
+        assert_eq!(table.node_id(), 0x28);
+        assert_eq!(table.read_u8(REG_NODE_ID), 0x28);
+
+        // 4. Remote bootloader invocation via Register 0x0B
+        table.write_u8(REG_CMD_REBOOT_BOOTLOADER, CMD_BOOTLOADER_REBOOT);
+        assert!(table.is_reboot_bootloader_requested());
+        assert!(table.check_and_clear_reboot_bootloader());
+        assert!(!table.is_reboot_bootloader_requested());
+        assert_eq!(table.read_u8(REG_CMD_REBOOT_BOOTLOADER), 0);
+
+        // 5. Cross-reset RAM mailbox token
+        assert_eq!(CROSS_RESET_MAILBOX_TOKEN, 0x5984_E3FA_6CA1_589B);
+        assert_eq!(BAREBOOT_MAILBOX_TOKEN, 0x5984_E3FA_6CA1_589B);
+        let mut mailbox_buf = [0u64; 2];
+        let mailbox_ptr = mailbox_buf.as_mut_ptr() as usize;
+        unsafe {
+            set_ram_mailbox_token(mailbox_ptr);
+        }
+        assert_eq!(mailbox_buf[0], 0x5984_E3FA_6CA1_589B);
+
+        // 6. Calibration commands and voltage clamps
+        table.request_calibration();
+        assert!(table.is_calibration_requested());
+        assert!(table.check_and_clear_calibration_request());
+        assert!(!table.is_calibration_requested());
+
+        table.set_calibration_voltage(2.2);
+        assert!((table.calibration_voltage() - 2.2).abs() < 1e-6);
+        assert!((table.read_f32(REG_CALIBRATION_VOLTAGE) - 2.2).abs() < 1e-6);
+
+        table.set_calibration_valid(true);
+        assert!(table.is_calibration_valid());
+        assert_eq!(table.read_u8(REG_CALIBRATION_VALID), 1);
+
+        // 7. Velocity gain direct update at 0x48
+        table.set_vel_p_gain(4.25);
+        assert!((table.vel_p_gain() - 4.25).abs() < 1e-6);
+        assert!((table.read_f32(REG_KP_VELOCITY) - 4.25).abs() < 1e-6);
+        assert!((table.read_f32(REG_VEL_P_GAIN) - 4.25).abs() < 1e-6);
+
+        // 8. Offset bounds clamping
+        assert_eq!(table.read_u8(CONTROL_TABLE_SIZE + 10), 0);
+        table.write_u8(CONTROL_TABLE_SIZE + 10, 0xFF); // Safe out of bounds write
+    }
+
+    #[test]
+    fn test_thermal_register_offsets_and_aliases() {
+        // Legacy aliases preserve the canonical offsets.
+        assert_eq!(REG_PRESENT_TEMP_MOSFET, 0x142);
+        assert_eq!(REG_PRESENT_TEMP_MOSFET, REG_PRESENT_TEMPERATURE);
+        assert_eq!(REG_TEMP_LIMIT_MOSFET, 0x100);
+        assert_eq!(REG_TEMP_LIMIT_MOSFET, REG_TEMPERATURE_LIMIT);
+
+        // New zones occupy the previously unallocated RAM tail.
+        assert_eq!(REG_PRESENT_TEMP_MCU, 0x16A);
+        assert_eq!(REG_PRESENT_TEMP_MOTOR, 0x16E);
+        assert_eq!(REG_TEMP_LIMIT_MCU, 0x172);
+        assert_eq!(REG_TEMP_LIMIT_MOTOR, 0x176);
+        assert_eq!(REG_THERMAL_RESERVED_START, 0x17A);
+        assert_eq!(REG_THERMAL_RESERVED_END, 0x17F);
+        assert!(REG_TEMP_LIMIT_MOTOR + 4 <= CONTROL_TABLE_SIZE);
+        assert_eq!(REG_TEMP_LIMIT_MOTOR + 4, REG_THERMAL_RESERVED_START);
+
+        // Zone metadata maps to the same offsets and error bits.
+        assert_eq!(ThermalZone::MOSFET.present_register(), 0x142);
+        assert_eq!(ThermalZone::MCU.present_register(), 0x16A);
+        assert_eq!(ThermalZone::MOTOR.present_register(), 0x16E);
+        assert_eq!(ThermalZone::MOSFET.limit_register(), 0x100);
+        assert_eq!(ThermalZone::MCU.limit_register(), 0x172);
+        assert_eq!(ThermalZone::MOTOR.limit_register(), 0x176);
+        assert_eq!(error_flags::OVERHEAT_MOSFET, 1 << 8);
+        assert_eq!(error_flags::OVERHEAT_MOTOR, 1 << 9);
+        assert_eq!(error_flags::OVERHEAT_MCU, 1 << 10);
+        assert_eq!(ThermalZone::MOSFET.error_flag(), error_flags::OVERHEAT_MOSFET);
+        assert_eq!(ThermalZone::MCU.error_flag(), error_flags::OVERHEAT_MCU);
+        assert_eq!(ThermalZone::MOTOR.error_flag(), error_flags::OVERHEAT_MOTOR);
+    }
+
+    #[test]
+    fn test_thermal_nan_defaults_aliases_and_independent_limits() {
+        let mut table = ControlTable::new();
+
+        // Unequipped zones report NAN; the legacy u16 channel defaults to 0.
+        assert!(table.present_temp_mcu().is_nan());
+        assert!(table.present_temp_motor().is_nan());
+        assert_eq!(table.present_temp_mosfet(), 0.0);
+        assert_eq!(table.present_temp_mosfet(), table.present_temperature());
+        assert_eq!(table.temp_limit_mosfet(), table.temperature_limit());
+
+        // Legacy write is visible through the MOSFET alias.
+        table.write_u16(REG_PRESENT_TEMPERATURE, 42);
+        assert_eq!(table.present_temp_mosfet(), 42.0);
+        table.set_present_temp_mosfet(55.9);
+        assert_eq!(table.read_u16(REG_PRESENT_TEMPERATURE), 55);
+
+        // New zones are independent f32 registers.
+        table.set_present_temp_mcu(61.25);
+        table.set_present_temp_motor(48.75);
+        assert_eq!(table.present_temp_mcu(), 61.25);
+        assert_eq!(table.present_temp_motor(), 48.75);
+        assert_eq!(table.present_temp_mosfet(), 55.0);
+
+        // MCU limit writes do not disturb the legacy or motor limit.
+        table.set_temp_limit_mcu(85.0);
+        assert_eq!(table.temp_limit_mcu(), 85.0);
+        assert_eq!(table.temp_limit_mosfet(), 75.0);
+        assert_eq!(table.temp_limit_motor(), 75.0);
+        table.set_temp_limit_motor(90.0);
+        assert_eq!(table.read_f32(REG_TEMPERATURE_LIMIT), 75.0);
+        assert_eq!(table.temp_limit_motor(), 90.0);
+    }
+
+    #[test]
+    fn test_each_thermal_zone_trips_independently() {
+        for (zone, hot, flag) in [
+            (ThermalZone::MOSFET, 80.0, error_flags::OVERHEAT_MOSFET),
+            (ThermalZone::MCU, 80.0, error_flags::OVERHEAT_MCU),
+            (ThermalZone::MOTOR, 80.0, error_flags::OVERHEAT_MOTOR),
+        ] {
+            let mut table = ControlTable::new();
+            table.set_torque_enable(true);
+            let readings = match zone {
+                ThermalZone::MOSFET => ThermalReadings {
+                    mosfet: hot,
+                    ..ThermalReadings::unequipped()
+                },
+                ThermalZone::MCU => ThermalReadings {
+                    mcu: hot,
+                    ..ThermalReadings::unequipped()
+                },
+                ThermalZone::MOTOR => ThermalReadings {
+                    motor: hot,
+                    ..ThermalReadings::unequipped()
+                },
+            };
+
+            table.evaluate_errors_zones(0.5, 5.0, readings);
+
+            assert_ne!(table.hardware_error_status() & flag, 0);
+            assert_ne!(table.hardware_error_status() & error_flags::OVERHEAT, 0);
+            assert!(!table.torque_enable());
+
+            // Other zones stay clear.
+            for other in [ThermalZone::MOSFET, ThermalZone::MCU, ThermalZone::MOTOR] {
+                if other != zone {
+                    assert_eq!(table.hardware_error_status() & other.error_flag(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_multiple_zones_and_nan_samples() {
+        let mut table = ControlTable::new();
+        table.set_torque_enable(true);
+        table.evaluate_errors_zones(
+            0.5,
+            5.0,
+            ThermalReadings {
+                mosfet: 80.0,
+                mcu: 95.0,
+                motor: f32::NAN,
+            },
+        );
+        let status = table.hardware_error_status();
+        assert_ne!(status & error_flags::OVERHEAT_MOSFET, 0);
+        assert_ne!(status & error_flags::OVERHEAT_MCU, 0);
+        assert_eq!(status & error_flags::OVERHEAT_MOTOR, 0);
+        assert_ne!(status & error_flags::OVERHEAT, 0);
+        assert!(!table.torque_enable());
+
+        // All zones unequipped (NAN) must not trip any flag.
+        let mut cold = ControlTable::new();
+        cold.set_torque_enable(true);
+        cold.evaluate_errors_zones(0.5, 5.0, ThermalReadings::unequipped());
+        assert_eq!(cold.hardware_error_status(), 0);
+        assert!(cold.torque_enable());
+    }
+
+    #[test]
+    fn test_legacy_evaluate_errors_wrapper_treats_temp_as_mosfet() {
+        let mut table = ControlTable::new();
+        table.set_torque_enable(true);
+        table.evaluate_errors(0.5, 5.0, 80.0);
+
+        let status = table.hardware_error_status();
+        assert_ne!(status & error_flags::OVERHEAT, 0);
+        assert_ne!(status & error_flags::OVERHEAT_MOSFET, 0);
+        assert_eq!(status & error_flags::OVERHEAT_MCU, 0);
+        assert_eq!(status & error_flags::OVERHEAT_MOTOR, 0);
+        assert!(!table.torque_enable());
+
+        // The legacy overcurrent and bus-voltage checks remain intact.
+        let mut table = ControlTable::new();
+        table.evaluate_errors(2.0, 2.5, 45.0);
+        let status = table.hardware_error_status();
+        assert_ne!(status & error_flags::OVERCURRENT, 0);
+        assert_ne!(status & error_flags::UNDERVOLTAGE, 0);
+        assert_eq!(status & error_flags::OVERHEAT, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // extended-telemetry-controls tests (tasks 1.1, 1.2, 2.1, 2.2, 3.1..3.4)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_extended_register_offsets_widths_and_alignment() {
+        // Canonical allocation from design.md Decision 2.
+        let expected: &[(usize, usize)] = &[
+            (REG_HARDWARE_CAPABILITIES, 0x1F8),
+            (REG_PRESENT_BUS_CURRENT, 0x180),
+            (REG_PRESENT_BUS_POWER, 0x184),
+            (REG_ACCUMULATED_ENERGY, 0x188),
+            (REG_FOC_IQ_MEASURED, 0x18C),
+            (REG_FOC_ID_MEASURED, 0x190),
+            (REG_MODULATION_INDEX, 0x194),
+            (REG_BRAKE_CHOPPER_DUTY, 0x198),
+            (REG_PRESENT_TORQUE, 0x19C),
+            (REG_PRESENT_ACCELERATION, 0x1A0),
+            (REG_TRACKING_ERROR, 0x1A4),
+            (REG_GEAR_DEFLECTION, 0x1A8),
+            (REG_GOAL_TORQUE_FF, 0x1AC),
+            (REG_IMPEDANCE_KP, 0x1B0),
+            (REG_IMPEDANCE_KD, 0x1B4),
+            (REG_MAG_FIELD_MAGNITUDE, 0x1B8),
+            (REG_MAG_STATUS_FLAGS, 0x1BC),
+            (REG_SENSOR_CRC_ERRORS, 0x1BE),
+            (REG_WATCHDOG_TIMEOUT_MS, 0x1C0),
+            (REG_WATCHDOG_TIME_LEFT_MS, 0x1C2),
+            (REG_TRAJECTORY_STATUS, 0x1C4),
+            (REG_IN_POSITION_BAND, 0x1C8),
+            (REG_POSITION_DEADBAND, 0x1CC),
+            (REG_LOOP_TIME_US, 0x1D0),
+            (REG_MAX_LOOP_JITTER_US, 0x1D2),
+            (REG_CPU_LOAD_PCT, 0x1D4),
+            (REG_HARDWARE_ERROR_STATUS_EXT, 0x1D8),
+            (REG_TOTAL_OPERATING_HOURS, 0x1DC),
+            (REG_TOTAL_REVOLUTIONS, 0x1E0),
+            (REG_FAULT_HISTORY, 0x1E8),
+            (REG_FAULT_HISTORY_END, 0x1F8),
+        ];
+        for &(actual, want) in expected {
+            assert_eq!(actual, want);
+        }
+
+        // Every new register fits inside the expanded table.
+        assert!(REG_FAULT_HISTORY_END <= CONTROL_TABLE_SIZE);
+        assert_eq!(REG_FAULT_HISTORY_END - REG_FAULT_HISTORY, 16);
+        assert_eq!(FAULT_HISTORY_SLOTS * FAULT_RECORD_SIZE, 16);
+
+        // 32/64-bit channels are naturally aligned.
+        for off in [
+            REG_HARDWARE_CAPABILITIES,
+            REG_PRESENT_BUS_CURRENT,
+            REG_PRESENT_BUS_POWER,
+            REG_ACCUMULATED_ENERGY,
+            REG_FOC_IQ_MEASURED,
+            REG_FOC_ID_MEASURED,
+            REG_MODULATION_INDEX,
+            REG_PRESENT_TORQUE,
+            REG_PRESENT_ACCELERATION,
+            REG_TRACKING_ERROR,
+            REG_GEAR_DEFLECTION,
+            REG_GOAL_TORQUE_FF,
+            REG_IMPEDANCE_KP,
+            REG_IMPEDANCE_KD,
+            REG_MAG_FIELD_MAGNITUDE,
+            REG_IN_POSITION_BAND,
+            REG_POSITION_DEADBAND,
+            REG_HARDWARE_ERROR_STATUS_EXT,
+            REG_TOTAL_OPERATING_HOURS,
+        ] {
+            assert_eq!(off % 4, 0, "register 0x{off:03X} must be 32-bit aligned");
+        }
+        assert_eq!(REG_TOTAL_REVOLUTIONS % 8, 0, "f64 channel must be 64-bit aligned");
+        for off in [
+            REG_SENSOR_CRC_ERRORS,
+            REG_WATCHDOG_TIMEOUT_MS,
+            REG_WATCHDOG_TIME_LEFT_MS,
+            REG_LOOP_TIME_US,
+            REG_MAX_LOOP_JITTER_US,
+        ] {
+            assert_eq!(off % 2, 0, "u16 channel 0x{off:03X} must be 16-bit aligned");
+        }
+
+        // Reserved gaps stay reserved.
+        assert_eq!(REG_THERMAL_RESERVED_START, 0x17A);
+        assert_eq!(REG_THERMAL_RESERVED_END, 0x17F);
+    }
+
+    #[test]
+    fn test_legacy_offsets_stable_after_expansion() {
+        // Every legacy offset, including change 1's thermal registers, is intact.
+        assert_eq!(REG_MODEL_NUMBER, 0x00);
+        assert_eq!(REG_HARDWARE_UID, 0x04);
+        assert_eq!(REG_BOARD_NODE_ID, 0x10);
+        assert_eq!(REG_BOARD_NAME, 0x11);
+        assert_eq!(REG_LED, 0x120);
+        assert_eq!(REG_STATUS_RETURN_LEVEL, 0x121);
+        assert_eq!(REG_REBOOT_CMD, 0x122);
+        assert_eq!(REG_SAVE_CONFIG_CMD, 0x123);
+        assert_eq!(REG_PROFILE_VELOCITY, 0x124);
+        assert_eq!(REG_PROFILE_ACCELERATION, 0x128);
+        assert_eq!(REG_TORQUE_ENABLE, 0x12C);
+        assert_eq!(REG_OPERATING_MODE, 0x12D);
+        assert_eq!(REG_GOAL_POSITION, 0x130);
+        assert_eq!(REG_GOAL_VELOCITY, 0x134);
+        assert_eq!(REG_GOAL_CURRENT, 0x138);
+        assert_eq!(REG_GOAL_VOLTAGE, 0x13C);
+        assert_eq!(REG_HARDWARE_ERROR_STATUS, 0x140);
+        assert_eq!(REG_PRESENT_TEMPERATURE, 0x142);
+        assert_eq!(REG_PRESENT_POSITION, 0x144);
+        assert_eq!(REG_PRESENT_BUS_VOLTAGE, 0x154);
+        assert_eq!(REG_MULTI_TURN_REVOLUTIONS, 0x162);
+        assert_eq!(REG_MULTI_TURN_ANGLE, 0x166);
+        assert_eq!(REG_PRESENT_TEMP_MCU, 0x16A);
+        assert_eq!(REG_PRESENT_TEMP_MOTOR, 0x16E);
+        assert_eq!(REG_TEMP_LIMIT_MCU, 0x172);
+        assert_eq!(REG_TEMP_LIMIT_MOTOR, 0x176);
+
+        // Writing a new telemetry register must not disturb a legacy neighbour.
+        let mut table = ControlTable::new();
+        table.write_f32(REG_PRESENT_BUS_VOLTAGE, 12.0);
+        table.write_f32(REG_PRESENT_TEMP_MCU, 44.0);
+        table.set_present_bus_current(1.25);
+        assert_eq!(table.read_f32(REG_PRESENT_BUS_VOLTAGE), 12.0);
+        assert_eq!(table.present_temp_mcu(), 44.0);
+    }
+
+    #[test]
+    fn test_unequipped_channels_default_nan_or_zero() {
+        let table = ControlTable::new();
+        for value in [
+            table.present_bus_current(),
+            table.present_bus_power(),
+            table.accumulated_energy(),
+            table.foc_iq_measured(),
+            table.foc_id_measured(),
+            table.modulation_index(),
+            table.present_torque(),
+            table.present_acceleration(),
+            table.tracking_error(),
+            table.gear_deflection(),
+            table.goal_torque_ff(),
+            table.impedance_kp(),
+            table.impedance_kd(),
+            table.mag_field_magnitude(),
+            table.in_position_band(),
+            table.position_deadband(),
+            table.total_operating_hours(),
+        ] {
+            assert!(value.is_nan(), "float channel must default to NAN");
+        }
+        assert!(table.total_revolutions().is_nan());
+        assert_eq!(table.brake_chopper_duty(), 0);
+        assert_eq!(table.mag_status_flags(), 0);
+        assert_eq!(table.sensor_crc_errors(), 0);
+        assert_eq!(table.watchdog_timeout_ms(), 0);
+        assert_eq!(table.watchdog_time_left_ms(), 0);
+        assert_eq!(table.trajectory_status(), 0);
+        assert_eq!(table.loop_time_us(), 0);
+        assert_eq!(table.max_loop_jitter_us(), 0);
+        assert_eq!(table.cpu_load_pct(), 0);
+        assert_eq!(table.hardware_error_status_ext(), 0);
+        assert_eq!(table.hardware_capabilities(), 0);
+        for i in 0..FAULT_HISTORY_SLOTS {
+            assert_eq!(table.fault_record(i), Some(FaultRecord { code: 0, zone: 0, timestamp_ms: 0 }));
+        }
+    }
+
+    #[test]
+    fn test_capability_bitmask_bits_and_firmware_publish() {
+        let bits = [
+            capabilities::CURRENT_SENSE,
+            capabilities::DUAL_ENCODER,
+            capabilities::TEMPERATURE,
+            capabilities::BRAKE_CHOPPER,
+            capabilities::MAGNETIC_DIAGNOSTICS,
+            capabilities::POWER_TELEMETRY,
+            capabilities::WATCHDOG,
+            capabilities::RTOS_PROFILING,
+        ];
+        assert_eq!(capabilities::CURRENT_SENSE, 1 << 0);
+        assert_eq!(capabilities::DUAL_ENCODER, 1 << 1);
+        assert_eq!(capabilities::TEMPERATURE, 1 << 2);
+        assert_eq!(capabilities::BRAKE_CHOPPER, 1 << 3);
+        assert_eq!(capabilities::MAGNETIC_DIAGNOSTICS, 1 << 4);
+
+        let mut table = ControlTable::new();
+        let mut mask = 0u32;
+        for bit in bits {
+            mask |= bit;
+            table.set_hardware_capabilities(mask);
+            assert!(table.has_capability(bit));
+        }
+        assert_eq!(table.hardware_capabilities(), mask);
+        assert_eq!(table.read_u32(REG_HARDWARE_CAPABILITIES), mask);
+        // Unequipped bit stays clear.
+        assert!(!table.has_capability(1 << 31));
+
+        // RO access is a profile concern (bus writes rejected); the accessor
+        // still permits firmware publication via set_hardware_capabilities.
+        table.set_hardware_capabilities(0);
+        assert_eq!(table.hardware_capabilities(), 0);
+    }
+
+    #[test]
+    fn test_capability_mask_does_not_overlap_board_name() {
+        const BOARD_NAME_END: usize = REG_BOARD_NAME + 15; // 0x11..0x1F
+        assert_eq!(BOARD_NAME_END, 0x20);
+        assert!(
+            REG_HARDWARE_CAPABILITIES >= BOARD_NAME_END,
+            "capability mask at 0x{:03X} overlaps BoardName 0x{:02X}..0x{:02X}",
+            REG_HARDWARE_CAPABILITIES,
+            REG_BOARD_NAME,
+            BOARD_NAME_END - 1
+        );
+        assert_eq!(REG_HARDWARE_CAPABILITIES, 0x1F8);
+        assert_eq!(REG_HARDWARE_CAPABILITIES % 4, 0);
+        assert_eq!(REG_HARDWARE_CAPABILITIES + 4, CONTROL_TABLE_SIZE - 4);
+        assert!(
+            REG_HARDWARE_CAPABILITIES >= REG_FAULT_HISTORY_END,
+            "capability mask must not overlap the fault-history FIFO"
+        );
+
+        let mut table = ControlTable::new();
+        let mask = capabilities::DUAL_ENCODER
+            | capabilities::TEMPERATURE
+            | capabilities::POWER_TELEMETRY;
+        table.set_hardware_capabilities(mask);
+        let before = table.hardware_capabilities();
+
+        // A full-length (15-byte) board name must leave the mask intact.
+        table.set_board_name("a_very_long_board_name_exceeding_15");
+        assert_eq!(table.board_name().len(), 15);
+        assert_eq!(table.hardware_capabilities(), before);
+        assert_eq!(table.read_u32(REG_HARDWARE_CAPABILITIES), mask);
+    }
+
+    #[test]
+    fn test_extended_error_flags_do_not_disturb_legacy_word() {
+        assert_eq!(error_flags_ext::STALL_DETECTED, 1 << 16);
+        assert_eq!(error_flags_ext::BUS_WATCHDOG, 1 << 17);
+        assert_eq!(error_flags_ext::SENSOR_LOSS, 1 << 18);
+        assert_eq!(error_flags_ext::MAGNET_FAULT, 1 << 19);
+        assert_eq!(error_flags_ext::PHASE_OPEN, 1 << 20);
+
+        let mut table = ControlTable::new();
+        table.set_hardware_error_status(0x07FF); // all legacy bits 0..10
+        table.set_error_flag_ext(error_flags_ext::STALL_DETECTED);
+        assert_eq!(table.read_u16(REG_HARDWARE_ERROR_STATUS), 0x07FF);
+        assert_eq!(table.hardware_error_status_ext(), 1 << 16);
+
+        for flag in [
+            error_flags_ext::BUS_WATCHDOG,
+            error_flags_ext::SENSOR_LOSS,
+            error_flags_ext::MAGNET_FAULT,
+            error_flags_ext::PHASE_OPEN,
+        ] {
+            table.set_error_flag_ext(flag);
+            assert_eq!(table.hardware_error_status_ext() & flag, flag);
+        }
+        assert_eq!(table.hardware_error_status(), 0x07FF);
+        assert_eq!(table.read_u16(REG_HARDWARE_ERROR_STATUS), 0x07FF);
+
+        table.clear_error_flag_ext(error_flags_ext::STALL_DETECTED);
+        assert_eq!(table.hardware_error_status_ext() & error_flags_ext::STALL_DETECTED, 0);
+        assert_eq!(table.hardware_error_status(), 0x07FF);
+    }
+
+    #[test]
+    fn test_power_energy_accessors_and_accumulation() {
+        let mut table = ControlTable::new();
+        table.set_present_bus_current(1.5);
+        table.set_present_bus_power(7.5);
+        table.set_foc_iq_measured(1.2);
+        table.set_foc_id_measured(-0.3);
+        table.set_modulation_index(0.8);
+        table.set_brake_chopper_duty(180);
+        assert_eq!(table.present_bus_current(), 1.5);
+        assert_eq!(table.present_bus_power(), 7.5);
+        assert_eq!(table.foc_iq_measured(), 1.2);
+        assert_eq!(table.foc_id_measured(), -0.3);
+        assert_eq!(table.modulation_index(), 0.8);
+        assert_eq!(table.brake_chopper_duty(), 180);
+        assert_eq!(table.read_f32(REG_PRESENT_BUS_CURRENT), 1.5);
+        assert_eq!(table.read_u8(REG_BRAKE_CHOPPER_DUTY), 180);
+
+        // 100 W for 36 s == 1 W·h. First sample starts from the NAN sentinel.
+        table.accumulate_energy(100.0, 36.0);
+        assert!((table.accumulated_energy() - 1.0).abs() < 1e-6);
+        table.accumulate_energy(0.0, 10.0);
+        assert!((table.accumulated_energy() - 1.0).abs() < 1e-6);
+
+        // Regeneration cannot drive the odometer negative.
+        let mut regen = ControlTable::new();
+        regen.accumulate_energy(-50.0, 36.0);
+        assert_eq!(regen.accumulated_energy(), 0.0);
+    }
+
+    #[test]
+    fn test_dynamics_impedance_accessors() {
+        let mut table = ControlTable::new();
+        table.set_present_torque(0.25);
+        table.set_present_acceleration(12.5);
+        table.set_tracking_error(-0.01);
+        table.set_gear_deflection(0.003);
+        table.set_goal_torque_ff(0.4);
+        table.set_impedance_kp(3.0);
+        table.set_impedance_kd(0.15);
+        assert_eq!(table.present_torque(), 0.25);
+        assert_eq!(table.present_acceleration(), 12.5);
+        assert_eq!(table.tracking_error(), -0.01);
+        assert_eq!(table.gear_deflection(), 0.003);
+        assert_eq!(table.goal_torque_ff(), 0.4);
+        assert_eq!(table.impedance_kp(), 3.0);
+        assert_eq!(table.impedance_kd(), 0.15);
+        assert_eq!(table.read_f32(REG_GEAR_DEFLECTION), 0.003);
+        assert_eq!(table.read_f32(REG_GOAL_TORQUE_FF), 0.4);
+    }
+
+    #[test]
+    fn test_sensor_diagnostics_and_magnet_fault() {
+        let mut table = ControlTable::new();
+        table.set_mag_field_magnitude(42.5);
+        table.set_mag_status_flags(0x01);
+        table.record_crc_error();
+        table.record_crc_error();
+        assert_eq!(table.mag_field_magnitude(), 42.5);
+        assert_eq!(table.mag_status_flags(), 0x01);
+        assert_eq!(table.sensor_crc_errors(), 2);
+
+        table.set_magnet_fault(0x80);
+        assert_eq!(table.mag_status_flags(), 0x81);
+        assert_eq!(table.hardware_error_status_ext() & error_flags_ext::MAGNET_FAULT,
+                   error_flags_ext::MAGNET_FAULT);
+
+        // Counter saturates at u16::MAX.
+        table.set_sensor_crc_errors(u16::MAX);
+        table.record_crc_error();
+        assert_eq!(table.sensor_crc_errors(), u16::MAX);
+    }
+
+    #[test]
+    fn test_watchdog_expiry_disarms_torque() {
+        let mut table = ControlTable::new();
+        table.set_torque_enable(true);
+        table.set_watchdog_timeout_ms(100);
+        table.feed_watchdog();
+        assert_eq!(table.watchdog_time_left_ms(), 100);
+        assert!(!table.tick_watchdog(40));
+        assert_eq!(table.watchdog_time_left_ms(), 60);
+        assert!(table.torque_enable());
+
+        assert!(table.tick_watchdog(60));
+        assert_eq!(table.watchdog_time_left_ms(), 0);
+        assert!(!table.torque_enable());
+        assert_eq!(table.hardware_error_status_ext() & error_flags_ext::BUS_WATCHDOG,
+                   error_flags_ext::BUS_WATCHDOG);
+
+        // Legacy 16-bit status is untouched by the watchdog.
+        assert_eq!(table.hardware_error_status(), 0);
+
+        // Disabled watchdog (timeout 0) never expires.
+        let mut disabled = ControlTable::new();
+        disabled.set_torque_enable(true);
+        assert!(!disabled.tick_watchdog(5000));
+        assert!(disabled.torque_enable());
+    }
+
+    #[test]
+    fn test_trajectory_band_and_profiling() {
+        let mut table = ControlTable::new();
+        table.set_trajectory_status(3);
+        table.set_position_deadband(0.05);
+        table.update_tracking(1.0, 0.97, -1.0);
+        assert_eq!(table.trajectory_status(), 3);
+        assert!((table.tracking_error() - 0.03).abs() < 1e-6);
+        assert_eq!(table.in_position_band(), 1.0);
+        table.update_tracking(1.0, 0.5, -1.0);
+        assert_eq!(table.in_position_band(), 0.0);
+
+        table.set_loop_time_us(45);
+        table.set_max_loop_jitter_us(7);
+        table.set_cpu_load_pct(250);
+        assert_eq!(table.loop_time_us(), 45);
+        assert_eq!(table.max_loop_jitter_us(), 7);
+        assert_eq!(table.cpu_load_pct(), 100);
+        assert_eq!(table.read_u16(REG_LOOP_TIME_US), 45);
+        assert_eq!(table.read_u16(REG_MAX_LOOP_JITTER_US), 7);
+    }
+
+    #[test]
+    fn test_fault_history_wraparound_and_bounds() {
+        let mut table = ControlTable::new();
+        for i in 0..FAULT_HISTORY_SLOTS {
+            table.push_fault_record(FaultRecord {
+                code: (i + 1) as u8,
+                zone: 0x10,
+                timestamp_ms: (100 * (i + 1)) as u16,
+            });
+        }
+        assert_eq!(table.fault_history_head(), 0);
+        for i in 0..FAULT_HISTORY_SLOTS {
+            let rec = table.fault_record(i).unwrap();
+            assert_eq!(rec.code, (i + 1) as u8);
+            assert_eq!(rec.timestamp_ms, (100 * (i + 1)) as u16);
+        }
+
+        let before = *table.as_bytes();
+        table.push_fault_record(FaultRecord { code: 99, zone: 0x20, timestamp_ms: 500 });
+        assert_eq!(table.fault_record(0).unwrap().code, 99);
+        assert_eq!(table.fault_record(1).unwrap().code, 2);
+        assert_eq!(table.fault_record(3).unwrap().code, 4);
+
+        // No byte outside the 16-byte FIFO window moved.
+        for i in 0..CONTROL_TABLE_SIZE {
+            if !(REG_FAULT_HISTORY..REG_FAULT_HISTORY_END).contains(&i) {
+                assert_eq!(table.as_bytes()[i], before[i], "byte 0x{i:03X} outside FIFO moved");
+            }
+        }
+        // FIFO bytes beyond the four records (0x1F8..0x1FF) also unchanged.
+        for i in REG_FAULT_HISTORY_END..CONTROL_TABLE_SIZE {
+            assert_eq!(table.as_bytes()[i], before[i]);
+        }
+
+        assert_eq!(table.fault_record(FAULT_HISTORY_SLOTS), None);
+        assert_eq!(FaultRecord::from_bytes([7, 8, 0x34, 0x12]).timestamp_ms, 0x1234);
+        assert_eq!(FaultRecord { code: 7, zone: 8, timestamp_ms: 0x1234 }.to_bytes(), [7, 8, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn test_total_hours_and_revolutions_f64_odometer() {
+        let mut table = ControlTable::new();
+        table.accumulate_operating_hours(3600.0);
+        assert!((table.total_operating_hours() - 1.0).abs() < 1e-6);
+        table.accumulate_revolutions(1234.5);
+        assert!((table.total_revolutions() - 1234.5).abs() < 1e-9);
+        table.accumulate_revolutions(-234.5);
+        assert!((table.total_revolutions() - 1000.0).abs() < 1e-9);
+        assert_eq!(table.read_f64(REG_TOTAL_REVOLUTIONS), 1000.0);
+
+        // Out-of-range f64 access is a safe zero/no-op.
+        table.write_f64(CONTROL_TABLE_SIZE, 1.0);
+        assert_eq!(table.read_f64(CONTROL_TABLE_SIZE), 0.0);
+    }
+
+    #[test]
+    fn test_sensor_bus_and_config_eeprom_persistence() {
+        let mut table = ControlTable::new();
+        assert_eq!(table.sensor_bus_freq_hz(), 1_000_000);
+        assert_eq!(table.sensor_range(), 1);
+        assert_eq!(table.sensor_averaging(), 0);
+        assert!(!table.sensor_crc_enable());
+
+        table.set_sensor_bus_freq_hz(400_000);
+        table.set_sensor_range(0);
+        table.set_sensor_averaging(3);
+        table.set_sensor_crc_enable(true);
+
+        let saved_eeprom = *table.eeprom_bytes();
+        let mut restored = ControlTable::new();
+        restored.eeprom_bytes_mut().copy_from_slice(&saved_eeprom);
+
+        assert_eq!(restored.sensor_bus_freq_hz(), 400_000);
+        assert_eq!(restored.sensor_range(), 0);
+        assert_eq!(restored.sensor_averaging(), 3);
+        assert!(restored.sensor_crc_enable());
+    }

@@ -129,14 +129,14 @@ barefoc/src/
 ## Usage Example
 
 ```rust,no_run
-use barefoc::math::*;
-use barefoc::common::pid::PIDController;
-use barefoc::common::time::Clock;
-use barefoc::motor::bldc::BLDCMotor;
-use barefoc::motor::enums::{FOCModulationType, MotionControlType, TorqueControlType};
-use barefoc::traits::driver::BLDCDriver;
-use barefoc::traits::sensor::Sensor;
-use barefoc::traits::current_sense::CurrentSense;
+use barefoc_core::math::*;
+use barefoc_core::common::pid::PIDController;
+use barefoc_core::common::time::Clock;
+use barefoc_core::motor::bldc::BLDCMotor;
+use barefoc_core::motor::enums::{FOCModulationType, MotionControlType, TorqueControlType};
+use barefoc_core::traits::driver::BLDCDriver;
+use barefoc_core::traits::sensor::Sensor;
+use barefoc_core::traits::current_sense::CurrentSense;
 
 fn setup_and_run<S, D, CS, C>(
     sensor: S,
@@ -184,8 +184,8 @@ fn setup_and_run<S, D, CS, C>(
 To connect existing community device drivers from [crates.io](https://crates.io) (e.g. an AS5600 driver) into BareFOC, implement the `barefoc::traits::sensor::Sensor` trait:
 
 ```rust,ignore
-use barefoc::common::time::Clock;
-use barefoc::traits::sensor::{Sensor, SensorBase};
+use barefoc_core::common::time::Clock;
+use barefoc_core::traits::sensor::{Sensor, SensorBase};
 use core::cell::RefCell;
 use embedded_hal::i2c::I2c;
 
@@ -227,7 +227,7 @@ For bare-metal targets, disable default features:
 
 ```toml
 [dependencies]
-barefoc = { version = "0.1", default-features = false, features = ["kinematics", "boot"] }
+barefoc-core = { version = "0.1", default-features = false, features = ["kinematics", "boot"] }
 ```
 
 ---

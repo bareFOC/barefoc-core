@@ -1,15 +1,15 @@
 //! Integration test covering the full ALIGN -> commit -> cold boot hydration lifecycle.
 
-use barefoc::control_table::ControlTable;
-use barefoc::motor::base::FOCMotor;
-use barefoc::motor::bldc::BLDCMotor;
-use barefoc::motor::enums::FOCMotorStatus;
-use barefoc::math::PhaseCurrent;
-use barefoc::traits::current_sense::{CurrentSense, CurrentSenseBase};
-use barefoc::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
-use barefoc::traits::sensor::{Direction, Sensor, SensorBase};
-use barefoc::traits::storage::ConfigStorage;
-use barefoc::common::time::Clock;
+use barefoc_core::control_table::ControlTable;
+use barefoc_core::motor::base::FOCMotor;
+use barefoc_core::motor::bldc::BLDCMotor;
+use barefoc_core::motor::enums::FOCMotorStatus;
+use barefoc_core::math::PhaseCurrent;
+use barefoc_core::traits::current_sense::{CurrentSense, CurrentSenseBase};
+use barefoc_core::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
+use barefoc_core::traits::sensor::{Direction, Sensor, SensorBase};
+use barefoc_core::traits::storage::ConfigStorage;
+use barefoc_core::common::time::Clock;
 
 struct TestClock;
 impl Clock for TestClock {

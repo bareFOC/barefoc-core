@@ -62,9 +62,9 @@ use crate::math::{constrain, isset};
 /// # Example
 ///
 /// ```ignore
-/// use barefoc::common::pid::PIDController;
-/// use barefoc::common::time::Clock;
-/// use barefoc::math::NOT_SET;
+/// use barefoc_core::common::pid::PIDController;
+/// use barefoc_core::common::time::Clock;
+/// use barefoc_core::math::NOT_SET;
 ///
 /// struct MyClock;
 /// impl Clock for MyClock { fn now_us(&self) -> u32 { 0 } }
