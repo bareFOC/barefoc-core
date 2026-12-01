@@ -4,6 +4,8 @@
 //! monotonicity verification, and 64-byte aligned non-volatile flash storage packing.
 
 pub mod autonomous;
+#[cfg(feature = "kinematics-2dof")]
+pub mod autonomous_2d;
 pub mod interactive;
 pub mod storage;
 
@@ -29,6 +31,10 @@ pub enum CalibCommand {
     SaveFlash = 7,
     /// Reset calibration state to Idle.
     Reset = 8,
+    /// Trigger autonomous 2-DOF star-ray boundary calibration.
+    StartAutonomous2D = 9,
+    /// Begin Freedrive "Teach & Trace" 2-DOF perimeter recording.
+    StartFreedrive2D = 10,
 }
 
 impl TryFrom<u8> for CalibCommand {
@@ -45,6 +51,8 @@ impl TryFrom<u8> for CalibCommand {
             6 => Ok(Self::Sweep),
             7 => Ok(Self::SaveFlash),
             8 => Ok(Self::Reset),
+            9 => Ok(Self::StartAutonomous2D),
+            10 => Ok(Self::StartFreedrive2D),
             _ => Err(()),
         }
     }
@@ -85,6 +93,11 @@ impl TryFrom<u8> for CalibState {
 }
 
 pub use autonomous::{AutonomousCalibrator, CalibrationConfig, CalibrationError, CalibrationResult};
+#[cfg(feature = "kinematics-2dof")]
+pub use autonomous_2d::{
+    recover_absolute_once, wrap_pi, Autonomous2DCalibrator, Calib2DConfig, Calib2DResult,
+    HomingMode,
+};
 pub use interactive::{InteractiveCalibrator, InteractiveState};
 pub use storage::{
     load_from_flash, save_to_flash, FlashCalibrationData, StorageError, FLASH_MAGIC, FLASH_VERSION,

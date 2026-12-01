@@ -4,11 +4,15 @@
 //! between motor rotor coordinates and robotic joint coordinates.
 
 pub mod analytical;
+#[cfg(feature = "kinematics-2dof")]
+pub mod boundary_2d;
 pub mod differential;
 pub mod linear;
 pub mod lut;
 
 pub use analytical::{AnalyticalLinkage, EccentricCam, FourBarBranch, FourBarLinkage};
+#[cfg(feature = "kinematics-2dof")]
+pub use boundary_2d::BoundaryLut2D;
 pub use differential::CoupledDifferential;
 pub use linear::LinearGear;
 pub use lut::LutTransmission;

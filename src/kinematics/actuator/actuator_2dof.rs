@@ -8,7 +8,7 @@ use crate::common::pid::PIDController;
 use crate::common::time::Clock;
 use crate::kinematics::actuator::motor::MotorControl;
 use crate::kinematics::sensor::Sensor2D;
-use crate::kinematics::transmission::Transmission;
+use crate::kinematics::transmission::{BoundaryLut2D, Transmission};
 
 /// 2-DOF coupled differential robotic joint actuator.
 pub struct Actuator2DOF<M1, M2, T, S2D, C: Clock> {
@@ -20,6 +20,8 @@ pub struct Actuator2DOF<M1, M2, T, S2D, C: Clock> {
     pub transmission: T,
     /// Multi-axis synchronous 2D sensor.
     pub sensor_2d: S2D,
+    /// Polar star-domain workspace boundary LUT.
+    pub boundary: BoundaryLut2D<16>,
     /// Outer position PID for axis 0 (Pitch / $\alpha$).
     pub pid_alpha: PIDController<C>,
     /// Outer position PID for axis 1 (Roll / $\beta$).
@@ -52,6 +54,7 @@ impl<M1, M2, T, S2D, C: Clock> Actuator2DOF<M1, M2, T, S2D, C> {
             motor2,
             transmission,
             sensor_2d,
+            boundary: BoundaryLut2D::disabled(),
             pid_alpha,
             pid_beta,
             outer_downsample: 10,
@@ -61,6 +64,12 @@ impl<M1, M2, T, S2D, C: Clock> Actuator2DOF<M1, M2, T, S2D, C> {
             last_cmd_velocities: [0.0, 0.0],
             motor_selected: 0,
         }
+    }
+
+    /// Attach a polar workspace boundary LUT.
+    pub fn with_boundary(mut self, boundary: BoundaryLut2D<16>) -> Self {
+        self.boundary = boundary;
+        self
     }
 
     /// Set outer loop decimation factor.
@@ -85,12 +94,13 @@ where
     /// 4. Projects joint velocities into motor velocity targets using the inverse Jacobian $\mathbf{J}^{-1}$.
     /// 5. Clamps to motor velocity limits and dispatches commands.
     pub fn step_outer(&mut self, target_joint_angles: [f32; 2], clock: &C) -> [f32; 2] {
-        self.target_joint_angles = target_joint_angles;
+        let clamped = self.boundary.clamp(target_joint_angles);
+        self.target_joint_angles = clamped;
         self.sensor_2d.update_2d(clock);
         self.current_joint_angles = self.sensor_2d.get_angles();
 
-        let err_alpha = target_joint_angles[0] - self.current_joint_angles[0];
-        let err_beta = target_joint_angles[1] - self.current_joint_angles[1];
+        let err_alpha = clamped[0] - self.current_joint_angles[0];
+        let err_beta = clamped[1] - self.current_joint_angles[1];
 
         let v_alpha = self.pid_alpha.update(err_alpha, clock);
         let v_beta = self.pid_beta.update(err_beta, clock);

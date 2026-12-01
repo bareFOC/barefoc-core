@@ -293,6 +293,9 @@ impl<const N: usize> InteractiveCalibrator<N> {
                 Ok(self.state)
             }
             CalibCommand::None => Ok(self.state),
+            CalibCommand::StartAutonomous2D | CalibCommand::StartFreedrive2D => {
+                Err(CalibrationError::InvalidState)
+            }
         }
     }
 

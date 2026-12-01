@@ -24,13 +24,14 @@ embedded-hal-mock = "0.10"
 # pulling in any hardware-specific backends. Embedded targets should disable
 # the default features and opt in to only the platform / sensor / driver
 # features they need.
-default = ["std", "kinematics", "boot"]
+default = ["std", "kinematics", "kinematics-2dof", "boot"]
 defmt = ["dep:defmt"]
 rtic = ["dep:rtic"]
 # Exposes `traits::BootTargetProvider` and the `BootTargetProvider` re-export.
 boot = []
 std = []
 kinematics = []
+kinematics-2dof = ["kinematics"]
 stm32f4 = []
 stm32g4 = []
 esp32 = []

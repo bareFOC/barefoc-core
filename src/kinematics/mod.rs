@@ -26,9 +26,9 @@ pub mod sensor;
 pub mod trajectory;
 pub mod transmission;
 
-pub use actuator::{
-    Actuator1DOF, Actuator2DOF, DualLoop1DOF, DualLoop2DOF, Joint1DOF, Joint2DOF, MotorControl,
-};
+pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorControl};
+#[cfg(feature = "kinematics-2dof")]
+pub use actuator::{Actuator2DOF, DualLoop2DOF, Joint2DOF};
 pub use assembly::{
     ActuatorAssembly, CalibTelemetry, JointPidState, JointTelemetry, MotorAxisTelemetry,
     TopologyConfig,
@@ -38,12 +38,19 @@ pub use calibration::{
     CalibrationConfig, CalibrationError, CalibrationResult, FlashCalibrationData,
     InteractiveCalibrator, InteractiveState, StorageError,
 };
+#[cfg(feature = "kinematics-2dof")]
+pub use calibration::{
+    recover_absolute_once, wrap_pi, Autonomous2DCalibrator, Calib2DConfig, Calib2DResult,
+    HomingMode,
+};
 pub use sensor::{AxisView, DualSensorAdapter, MockSensor2D, Sensor2D};
 pub use trajectory::{MultiTurnAccumulator, TrapezoidalTrajectory};
 pub use transmission::{
     AnalyticalLinkage, CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch,
     FourBarLinkage, LinearGear, LutTransmission, Transmission,
 };
+#[cfg(feature = "kinematics-2dof")]
+pub use transmission::BoundaryLut2D;
 
 #[cfg(test)]
 mod tests {
@@ -395,6 +402,7 @@ mod tests {
     // Actuator2DOF Tests
     // -----------------------------------------------------------------------
 
+    #[cfg(feature = "kinematics-2dof")]
     #[test]
     fn test_actuator_2dof_decoupling() {
         let clock = MockClock::new();
@@ -467,6 +475,7 @@ mod tests {
         assert_eq!(joint.motor.loop_foc_count, 1);
     }
 
+    #[cfg(feature = "kinematics-2dof")]
     #[test]
     fn test_joint_2dof_gimbal_coupled_differential_without_output_encoder() {
         let clock = MockClock::new();
@@ -499,6 +508,14 @@ mod tests {
         gimbal.step([0.4, 0.1], &clock);
         assert_eq!(gimbal.motor1.loop_foc_count, 1);
         assert_eq!(gimbal.motor2.loop_foc_count, 1);
+
+        // BoundaryLut2D clamps out-of-bounds target before inverse()
+        let boundary = BoundaryLut2D::<16>::new([0.0, 0.0], [0.5; 16], 0.05);
+        gimbal.boundary = boundary;
+        let clamped_mot = gimbal.step_joint([2.0, 0.0], &clock);
+        // Clamped target = [0.45, 0.0] -> m1 = 2.0 * 0.45 = 0.9, m2 = 0.9
+        assert!((clamped_mot[0] - 0.9).abs() < 1e-4);
+        assert!((clamped_mot[1] - 0.9).abs() < 1e-4);
     }
 
     // -----------------------------------------------------------------------

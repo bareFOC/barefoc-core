@@ -7,7 +7,7 @@
 
 use crate::common::time::Clock;
 use crate::kinematics::actuator::motor::MotorControl;
-use crate::kinematics::transmission::Transmission;
+use crate::kinematics::transmission::{BoundaryLut2D, Transmission};
 
 /// 2-DOF single-loop coupled joint controller (no output encoder required).
 pub struct Joint2DOF<M1, M2, T> {
@@ -17,7 +17,9 @@ pub struct Joint2DOF<M1, M2, T> {
     pub motor2: M2,
     /// 2-DOF coupled transmission mechanism.
     pub transmission: T,
-    /// Target joint angles $[\alpha, \beta]$ in radians.
+    /// Polar star-domain workspace boundary LUT.
+    pub boundary: BoundaryLut2D<16>,
+    /// Target joint angles $[\alpha, \beta]$ in radians (clamped by `boundary`).
     pub target_joint_angles: [f32; 2],
     /// Last sampled joint angles $[\alpha, \beta]$ in radians (computed via forward kinematics).
     pub current_joint_angles: [f32; 2],
@@ -32,10 +34,17 @@ impl<M1, M2, T> Joint2DOF<M1, M2, T> {
             motor1,
             motor2,
             transmission,
+            boundary: BoundaryLut2D::disabled(),
             target_joint_angles: [0.0, 0.0],
             current_joint_angles: [0.0, 0.0],
             last_motor_targets: [0.0, 0.0],
         }
+    }
+
+    /// Attach a polar workspace boundary LUT.
+    pub fn with_boundary(mut self, boundary: BoundaryLut2D<16>) -> Self {
+        self.boundary = boundary;
+        self
     }
 
     /// Return the last sampled joint angles $[\alpha, \beta]$ in radians.
@@ -56,8 +65,9 @@ where
         M1: MotorControl<C>,
         M2: MotorControl<C>,
     {
-        self.target_joint_angles = target_joint_angles;
-        let mot_targets = self.transmission.inverse(&target_joint_angles);
+        let clamped = self.boundary.clamp(target_joint_angles);
+        self.target_joint_angles = clamped;
+        let mot_targets = self.transmission.inverse(&clamped);
         self.last_motor_targets = mot_targets;
         self.motor1.move_motor(mot_targets[0], clock);
         self.motor2.move_motor(mot_targets[1], clock);
