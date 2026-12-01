@@ -27,6 +27,7 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod discovery;
 pub mod encoder;
 pub mod generic;
 pub mod hall;

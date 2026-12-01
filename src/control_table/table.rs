@@ -23,6 +23,8 @@ impl ControlTable {
     pub const CMD_REBOOT_BOOTLOADER: usize = REG_CMD_REBOOT_BOOTLOADER;
     /// Register offset for interactive guided calibration trigger (`0x0C`).
     pub const CMD_RUN_CALIBRATION: usize = REG_CMD_RUN_CALIBRATION;
+    /// Register offset for on-demand sensor discovery trigger (`0x0D`).
+    pub const CMD_SCAN_SENSORS: usize = REG_CMD_SCAN_SENSORS;
     /// Register offset for calibration voltage safe clamp (`0x24`).
     pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
     /// Register offset for calibration validity status flag (`0x25`).
@@ -54,6 +56,7 @@ impl ControlTable {
         self.write_u8(REG_BOARD_NODE_ID, 0x40); // Default address 0x40 (offset 0x10)
         self.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0x00);
         self.write_u8(REG_CMD_RUN_CALIBRATION, 0x00);
+        self.write_u8(REG_CMD_SCAN_SENSORS, 0x00);
         self.write_u8(REG_JOINT0_ADDR, 0);
         self.write_u8(REG_JOINT1_ADDR, 1);
         self.write_u8(REG_JOINT2_ADDR, 2);
@@ -645,6 +648,75 @@ impl ControlTable {
     /// Request execution of guided motor calibration via Register 0x0C.
     pub fn request_calibration(&mut self) {
         self.write_u8(REG_CMD_RUN_CALIBRATION, CMD_RUN_CALIBRATION);
+    }
+
+    /// Check if on-demand sensor discovery was requested (`0x01` at `REG_CMD_SCAN_SENSORS`).
+    pub fn is_scan_sensors_requested(&self) -> bool {
+        self.read_u8(REG_CMD_SCAN_SENSORS) == CMD_SCAN_SENSORS
+    }
+
+    /// Clear on-demand sensor discovery command register.
+    pub fn clear_scan_sensors_request(&mut self) {
+        self.write_u8(REG_CMD_SCAN_SENSORS, 0);
+    }
+
+    /// Check and clear on-demand sensor discovery command request.
+    pub fn check_and_clear_scan_sensors_request(&mut self) -> bool {
+        if self.is_scan_sensors_requested() {
+            self.clear_scan_sensors_request();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Issue an on-demand sensor discovery request via `REG_CMD_SCAN_SENSORS`.
+    pub fn request_scan_sensors(&mut self) {
+        self.write_u8(REG_CMD_SCAN_SENSORS, CMD_SCAN_SENSORS);
+    }
+
+    /// Read the number of sensors found by the last on-demand scan (`0..=4`).
+    pub fn scan_sensor_count(&self) -> u8 {
+        self.read_u8(REG_SCAN_SENSOR_COUNT).min(SCAN_SENSOR_SLOTS as u8)
+    }
+
+    /// Read discovered sensor record `slot` (`0..4`) from the read-only scan result registers.
+    pub fn scan_sensor(&self, slot: usize) -> Option<crate::DiscoveredSensor> {
+        let count = self.scan_sensor_count() as usize;
+        if slot >= count {
+            return None;
+        }
+        let off = reg_scan_sensor(slot)?;
+        let bytes = [
+            self.bytes[off],
+            self.bytes[off + 1],
+            self.bytes[off + 2],
+        ];
+        Some(crate::DiscoveredSensor::from_compact_bytes(bytes))
+    }
+
+    /// Write on-demand scan results into the read-only scan result registers without
+    /// modifying any motor sensor slot assignments (`Sensor0..3Type` / `Sensor0..3BusAddr`).
+    pub fn set_scan_results(&mut self, sensors: &[crate::DiscoveredSensor]) {
+        self.clear_scan_results();
+        let count = sensors.len().min(SCAN_SENSOR_SLOTS);
+        self.write_u8(REG_SCAN_SENSOR_COUNT, count as u8);
+        for (slot, sensor) in sensors.iter().take(count).enumerate() {
+            if let Some(off) = reg_scan_sensor(slot) {
+                let bytes = sensor.to_compact_bytes();
+                self.bytes[off..off + SCAN_SENSOR_RECORD_SIZE].copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    /// Clear all on-demand scan result registers.
+    pub fn clear_scan_results(&mut self) {
+        self.write_u8(REG_SCAN_SENSOR_COUNT, 0);
+        for slot in 0..SCAN_SENSOR_SLOTS {
+            if let Some(off) = reg_scan_sensor(slot) {
+                self.bytes[off..off + SCAN_SENSOR_RECORD_SIZE].fill(0);
+            }
+        }
     }
 
     /// Read calibration safety voltage clamp (f32, V, default 1.5 V).

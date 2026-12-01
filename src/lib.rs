@@ -55,6 +55,10 @@ pub use traits::ConfigStorage;
 pub use traits::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
 
 pub mod sensors;
+pub use sensors::discovery::{
+    scan_i2c_bus, scan_i2c_standard, DiscoveredSensor, MAX_DISCOVERED_SENSORS,
+    STANDARD_I2C_FREQUENCIES_HZ,
+};
 
 pub mod drivers;
 

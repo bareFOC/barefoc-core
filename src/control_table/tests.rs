@@ -1105,3 +1105,39 @@ use super::*;
         assert_eq!(restored.sensor_type(3), SensorType::As5600);
         assert_eq!(restored.sensor_bus_addr(3), 0x36);
     }
+
+    #[test]
+    fn test_on_demand_scan_sensors_command_and_results_preserve_assignments() {
+        let mut table = ControlTable::new();
+        table.set_sensor_type(0, SensorType::None);
+        table.set_sensor_bus_addr(0, 0);
+
+        assert!(!table.is_scan_sensors_requested());
+        table.request_scan_sensors();
+        assert!(table.is_scan_sensors_requested());
+        assert!(table.check_and_clear_scan_sensors_request());
+        assert!(!table.is_scan_sensors_requested());
+
+        let found = [
+            crate::DiscoveredSensor {
+                sensor_type: SENSOR_TYPE_TMAG5273,
+                bus_addr_or_cs: 0x35,
+                max_freq_hz: 1_000_000,
+            },
+            crate::DiscoveredSensor {
+                sensor_type: SENSOR_TYPE_AS5600,
+                bus_addr_or_cs: 0x36,
+                max_freq_hz: 400_000,
+            },
+        ];
+        table.set_scan_results(&found);
+
+        assert_eq!(table.scan_sensor_count(), 2);
+        assert_eq!(table.scan_sensor(0), Some(found[0]));
+        assert_eq!(table.scan_sensor(1), Some(found[1]));
+        assert_eq!(table.scan_sensor(2), None);
+
+        // Scan results must NEVER auto-assign motor sensor slots.
+        assert_eq!(table.sensor_type(0), SensorType::None);
+        assert_eq!(table.sensor_bus_addr(0), 0);
+    }
