@@ -1223,6 +1223,50 @@ impl ControlTable {
         self.write_u8(REG_SENSOR_OFFSET_2, offset as u8);
     }
 
+    /// Read the runtime [`SensorType`] for sensor slot `slot` (`0..4`).
+    pub fn sensor_type(&self, slot: usize) -> SensorType {
+        reg_sensor_type(slot)
+            .and_then(|off| SensorType::try_from(self.read_u8(off)).ok())
+            .unwrap_or(SensorType::None)
+    }
+
+    /// Set the runtime [`SensorType`] for sensor slot `slot` (`0..4`) in EEPROM.
+    pub fn set_sensor_type(&mut self, slot: usize, sensor_type: SensorType) {
+        if let Some(off) = reg_sensor_type(slot) {
+            self.write_u8(off, sensor_type as u8);
+        }
+    }
+
+    /// Read the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`).
+    pub fn sensor_bus_addr(&self, slot: usize) -> u8 {
+        reg_sensor_bus_addr(slot)
+            .map(|off| self.read_u8(off))
+            .unwrap_or(0)
+    }
+
+    /// Set the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`) in EEPROM.
+    pub fn set_sensor_bus_addr(&mut self, slot: usize, addr: u8) {
+        if let Some(off) = reg_sensor_bus_addr(slot) {
+            self.write_u8(off, addr);
+        }
+    }
+
+    /// Build a portable [`crate::traits::sensor::SensorConfig`] from the EEPROM sensor registers.
+    pub fn sensor_config(&self) -> crate::traits::sensor::SensorConfig {
+        crate::traits::sensor::SensorConfig {
+            range: self.sensor_range(),
+            averaging: self.sensor_averaging(),
+            crc_enabled: self.sensor_crc_enable(),
+            tempco: self.sensor_tempco(),
+            read_mode: self.sensor_read_mode(),
+            gain_channel: self.sensor_gain_channel(),
+            gain: self.sensor_gain(),
+            offset_1: self.sensor_offset_1(),
+            offset_2: self.sensor_offset_2(),
+            ..crate::traits::sensor::SensorConfig::default()
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Extended 32-bit error flags (shadow register at 0x1D8)
     // -----------------------------------------------------------------------

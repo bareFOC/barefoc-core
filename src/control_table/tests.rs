@@ -1079,3 +1079,29 @@ use super::*;
         assert_eq!(table.read_u8(0xE2), 0);
         assert_eq!(table.coupling_mask(), 0x00);
     }
+
+    #[test]
+    fn test_per_slot_sensor_type_and_bus_addr_eeprom_persistence() {
+        let mut table = ControlTable::new();
+        table.set_sensor_type(0, SensorType::Tmag5273);
+        table.set_sensor_bus_addr(0, 0x35);
+        table.set_sensor_type(1, SensorType::Mt6701);
+        table.set_sensor_bus_addr(1, 1);
+        table.set_sensor_type(2, SensorType::As5048a);
+        table.set_sensor_bus_addr(2, 2);
+        table.set_sensor_type(3, SensorType::As5600);
+        table.set_sensor_bus_addr(3, 0x36);
+
+        let eeprom_snapshot = *table.eeprom_bytes();
+        let mut restored = ControlTable::new();
+        restored.eeprom_bytes_mut().copy_from_slice(&eeprom_snapshot);
+
+        assert_eq!(restored.sensor_type(0), SensorType::Tmag5273);
+        assert_eq!(restored.sensor_bus_addr(0), 0x35);
+        assert_eq!(restored.sensor_type(1), SensorType::Mt6701);
+        assert_eq!(restored.sensor_bus_addr(1), 1);
+        assert_eq!(restored.sensor_type(2), SensorType::As5048a);
+        assert_eq!(restored.sensor_bus_addr(2), 2);
+        assert_eq!(restored.sensor_type(3), SensorType::As5600);
+        assert_eq!(restored.sensor_bus_addr(3), 0x36);
+    }
