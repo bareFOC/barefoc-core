@@ -39,7 +39,9 @@
 #![allow(non_camel_case_types)]
 
 use crate::common::time::Clock;
-use crate::traits::sensor::{Sensor, SensorBase};
+use crate::traits::sensor::{
+    Sensor, SensorBase, SensorConfig, SensorConfigError, SensorRuntimeConfig,
+};
 use core::cell::{Cell, RefCell};
 use embedded_hal::i2c;
 
@@ -251,8 +253,19 @@ impl<C: Clock, I2C: i2c::I2c> Sensor<C> for MagneticSensorI2C<C, I2C> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
+impl<C: Clock, I2C: i2c::I2c> SensorRuntimeConfig for MagneticSensorI2C<C, I2C> {
+    fn sensor_config(&self) -> SensorConfig {
+        SensorConfig::default()
+    }
+
+    fn apply_sensor_config(&mut self, cfg: SensorConfig) -> Result<(), SensorConfigError> {
+        if cfg == self.sensor_config() {
+            Ok(())
+        } else {
+            Err(SensorConfigError::Unsupported)
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

@@ -1019,6 +1019,12 @@ use super::*;
         table.set_sensor_range(0);
         table.set_sensor_averaging(3);
         table.set_sensor_crc_enable(true);
+        table.set_sensor_tempco(1);
+        table.set_sensor_read_mode(1);
+        table.set_sensor_gain_channel(2);
+        table.set_sensor_gain(0xA5);
+        table.set_sensor_offset_1(-12);
+        table.set_sensor_offset_2(18);
 
         let saved_eeprom = *table.eeprom_bytes();
         let mut restored = ControlTable::new();
@@ -1028,6 +1034,12 @@ use super::*;
         assert_eq!(restored.sensor_range(), 0);
         assert_eq!(restored.sensor_averaging(), 3);
         assert!(restored.sensor_crc_enable());
+        assert_eq!(restored.sensor_tempco(), 1);
+        assert_eq!(restored.sensor_read_mode(), 1);
+        assert_eq!(restored.sensor_gain_channel(), 2);
+        assert_eq!(restored.sensor_gain(), 0xA5);
+        assert_eq!(restored.sensor_offset_1(), -12);
+        assert_eq!(restored.sensor_offset_2(), 18);
     }
 
     #[test]

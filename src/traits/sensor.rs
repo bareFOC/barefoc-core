@@ -188,6 +188,18 @@ pub struct SensorConfig {
     pub crc_enabled: bool,
     /// Enable input glitch filter when supported by the sensor.
     pub glitch_filter: bool,
+    /// Magnetic temperature coefficient index (`0` = None, `1` = NdFeB 0.12%/°C, `2` = Ceramic 0.2%/°C).
+    pub tempco: u8,
+    /// Bus read mode index (`0` = Standard 3-byte, `1` = 1-byte 16-bit, `2` = 1-byte 8-bit).
+    pub read_mode: u8,
+    /// Volatile gain adjustment channel (`0` = None, `1` = Channel 1, `2` = Channel 2).
+    pub gain_channel: u8,
+    /// Volatile gain register value (`0..=255`, representing `gain / 256` on TMAG5273).
+    pub gain: u8,
+    /// Signed 8-bit volatile offset calibration for channel 1.
+    pub offset_1: i8,
+    /// Signed 8-bit volatile offset calibration for channel 2.
+    pub offset_2: i8,
 }
 
 impl Default for SensorConfig {
@@ -198,6 +210,12 @@ impl Default for SensorConfig {
             power_mode: 0,
             crc_enabled: false,
             glitch_filter: false,
+            tempco: 0,
+            read_mode: 0,
+            gain_channel: 0,
+            gain: 0,
+            offset_1: 0,
+            offset_2: 0,
         }
     }
 }

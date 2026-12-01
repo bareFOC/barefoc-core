@@ -1163,6 +1163,66 @@ impl ControlTable {
         self.write_u8(REG_SENSOR_CRC_ENABLE, if enable { 1 } else { 0 });
     }
 
+    /// Read the configured sensor magnetic temperature compensation (`0` = None, `1` = NdBFe, `2` = Ceramic).
+    pub fn sensor_tempco(&self) -> u8 {
+        self.read_u8(REG_SENSOR_TEMPCO)
+    }
+
+    /// Set the configured sensor magnetic temperature compensation.
+    pub fn set_sensor_tempco(&mut self, tempco: u8) {
+        self.write_u8(REG_SENSOR_TEMPCO, tempco);
+    }
+
+    /// Read the configured sensor I2C read mode (`0` = Standard, `1` = OneByte16Bit, `2` = OneByte8Bit).
+    pub fn sensor_read_mode(&self) -> u8 {
+        self.read_u8(REG_SENSOR_READ_MODE)
+    }
+
+    /// Set the configured sensor I2C read mode.
+    pub fn set_sensor_read_mode(&mut self, mode: u8) {
+        self.write_u8(REG_SENSOR_READ_MODE, mode);
+    }
+
+    /// Read the configured sensor volatile gain channel (`0` = None, `1` = Ch1, `2` = Ch2).
+    pub fn sensor_gain_channel(&self) -> u8 {
+        self.read_u8(REG_SENSOR_GAIN_CHANNEL)
+    }
+
+    /// Set the configured sensor volatile gain channel.
+    pub fn set_sensor_gain_channel(&mut self, ch: u8) {
+        self.write_u8(REG_SENSOR_GAIN_CHANNEL, ch);
+    }
+
+    /// Read the configured sensor volatile gain register (`0..=255`).
+    pub fn sensor_gain(&self) -> u8 {
+        self.read_u8(REG_SENSOR_GAIN)
+    }
+
+    /// Set the configured sensor volatile gain register.
+    pub fn set_sensor_gain(&mut self, gain: u8) {
+        self.write_u8(REG_SENSOR_GAIN, gain);
+    }
+
+    /// Read the configured sensor volatile offset 1 (`i8`).
+    pub fn sensor_offset_1(&self) -> i8 {
+        self.read_u8(REG_SENSOR_OFFSET_1) as i8
+    }
+
+    /// Set the configured sensor volatile offset 1 (`i8`).
+    pub fn set_sensor_offset_1(&mut self, offset: i8) {
+        self.write_u8(REG_SENSOR_OFFSET_1, offset as u8);
+    }
+
+    /// Read the configured sensor volatile offset 2 (`i8`).
+    pub fn sensor_offset_2(&self) -> i8 {
+        self.read_u8(REG_SENSOR_OFFSET_2) as i8
+    }
+
+    /// Set the configured sensor volatile offset 2 (`i8`).
+    pub fn set_sensor_offset_2(&mut self, offset: i8) {
+        self.write_u8(REG_SENSOR_OFFSET_2, offset as u8);
+    }
+
     // -----------------------------------------------------------------------
     // Extended 32-bit error flags (shadow register at 0x1D8)
     // -----------------------------------------------------------------------

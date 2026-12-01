@@ -39,7 +39,9 @@
 #![allow(non_camel_case_types)]
 
 use crate::common::time::Clock;
-use crate::traits::sensor::{Sensor, SensorBase};
+use crate::traits::sensor::{
+    Sensor, SensorBase, SensorConfig, SensorConfigError, SensorRuntimeConfig,
+};
 use core::cell::RefCell;
 use embedded_hal::spi;
 
@@ -281,6 +283,20 @@ impl<C: Clock, SPI: spi::SpiDevice<u16>> Sensor<C> for MagneticSensorSPI<C, SPI>
         match self.get_raw_count() {
             Ok(raw) => (raw as f32) * crate::math::_2PI / self.cpr,
             Err(_) => 0.0,
+        }
+    }
+}
+
+impl<C: Clock, SPI: spi::SpiDevice<u16>> SensorRuntimeConfig for MagneticSensorSPI<C, SPI> {
+    fn sensor_config(&self) -> SensorConfig {
+        SensorConfig::default()
+    }
+
+    fn apply_sensor_config(&mut self, cfg: SensorConfig) -> Result<(), SensorConfigError> {
+        if cfg == self.sensor_config() {
+            Ok(())
+        } else {
+            Err(SensorConfigError::Unsupported)
         }
     }
 }
