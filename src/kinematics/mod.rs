@@ -31,7 +31,7 @@ pub use actuator::{
 };
 pub use assembly::{
     ActuatorAssembly, CalibTelemetry, JointPidState, JointTelemetry, MotorAxisTelemetry,
-    TopologyConfig, TopologyPreset,
+    TopologyConfig,
 };
 pub use calibration::{
     load_from_flash, save_to_flash, AutonomousCalibrator, CalibCommand, CalibState,
@@ -809,42 +809,26 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ActuatorAssembly & Topology Manager Tests
+    // ActuatorAssembly & Coupling Mask Tests
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_topology_preset_and_config_serialization() {
-        assert_eq!(TopologyPreset::Four1Dof as u8, 0);
-        assert_eq!(TopologyPreset::Two2Dof as u8, 1);
-        assert_eq!(TopologyPreset::One1DofOne2Dof as u8, 2);
-        assert_eq!(TopologyPreset::Two1DofOne2Dof as u8, 3);
-        assert_eq!(TopologyPreset::Custom as u8, 0xFF);
-
-        assert_eq!(TopologyPreset::from_u8(0), TopologyPreset::Four1Dof);
-        assert_eq!(TopologyPreset::from_u8(1), TopologyPreset::Two2Dof);
-        assert_eq!(TopologyPreset::from_u8(2), TopologyPreset::One1DofOne2Dof);
-        assert_eq!(TopologyPreset::from_u8(3), TopologyPreset::Two1DofOne2Dof);
-        assert_eq!(TopologyPreset::from_u8(0xFF), TopologyPreset::Custom);
-        assert_eq!(TopologyPreset::from_u8(42), TopologyPreset::Custom);
-
+    fn test_topology_config_serialization() {
         let default_cfg = TopologyConfig::default();
-        assert_eq!(default_cfg.preset, TopologyPreset::Four1Dof);
         assert_eq!(default_cfg.sensor_map, [0, 1, 2, 3]);
         assert_eq!(default_cfg.coupling_mask, 0x00);
 
-        let custom_cfg = TopologyConfig {
-            preset: TopologyPreset::Two2Dof,
+        let cfg = TopologyConfig {
             sensor_map: [3, 2, 1, 0],
             coupling_mask: 0x03,
         };
-        let bytes = custom_cfg.to_bytes();
-        assert_eq!(bytes.len(), 6);
-        assert_eq!(bytes[0], 1);
-        assert_eq!(bytes[1..5], [3, 2, 1, 0]);
-        assert_eq!(bytes[5], 0x03);
+        let bytes = cfg.to_bytes();
+        assert_eq!(bytes.len(), 5);
+        assert_eq!(bytes[0..4], [3, 2, 1, 0]);
+        assert_eq!(bytes[4], 0x03);
 
         let restored = TopologyConfig::from_bytes(&bytes);
-        assert_eq!(restored, custom_cfg);
+        assert_eq!(restored, cfg);
     }
 
     #[test]
@@ -853,7 +837,6 @@ mod tests {
             gear_ratio: 21.0,
             zero_offset: 0.123,
             topology: TopologyConfig {
-                preset: TopologyPreset::Two2Dof,
                 sensor_map: [2, 3, 0, 1],
                 coupling_mask: 0x03,
             },
@@ -861,20 +844,34 @@ mod tests {
         };
         data.update_checksum();
 
+        assert_eq!(data.version, 2);
         assert_eq!(core::mem::size_of::<FlashCalibrationData>(), 64);
         assert_eq!(core::mem::align_of::<FlashCalibrationData>(), 64);
 
         let block = data.serialize_to_block();
+        // 5-byte topology at 42..47, 13 reserved bytes at 47..60, CRC at 60..64.
+        assert_eq!(block[42..47], [2, 3, 0, 1, 0x03]);
+        assert_eq!(&block[47..60], &[0u8; 13]);
+
         let restored = FlashCalibrationData::deserialize_from_block(&block).expect("valid block");
-        assert_eq!(restored.topology.preset, TopologyPreset::Two2Dof);
         assert_eq!(restored.topology.sensor_map, [2, 3, 0, 1]);
         assert_eq!(restored.topology.coupling_mask, 0x03);
+        assert_eq!(restored.reserved, [0u8; 13]);
+
+        // Tampering with a topology byte must invalidate the CRC over 0..60.
+        let mut corrupted = block;
+        corrupted[46] ^= 0xFF;
+        assert_eq!(
+            FlashCalibrationData::from_bytes(&corrupted).unwrap_err(),
+            StorageError::ChecksumMismatch
+        );
     }
 
     #[test]
-    fn test_actuator_assembly_four_1dof_topology() {
+    fn test_actuator_assembly_all_1dof_coupling() {
         let clock = MockClock::new();
         let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
+        assert_eq!(assembly.coupling_mask(), 0x00);
 
         let mut motors = [
             MockMotor::new(),
@@ -923,10 +920,11 @@ mod tests {
     }
 
     #[test]
-    fn test_actuator_assembly_two_2dof_topology() {
+    fn test_actuator_assembly_two_2dof_coupling() {
         let clock = MockClock::new();
         let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
-        assembly.set_topology(TopologyPreset::Two2Dof);
+        assembly.set_coupling_mask(0x03);
+        assert_eq!(assembly.coupling_mask(), 0x03);
 
         let mut motors = [
             MockMotor::new(),
@@ -969,10 +967,11 @@ mod tests {
     }
 
     #[test]
-    fn test_actuator_assembly_one_1dof_one_2dof_topology() {
+    fn test_actuator_assembly_one_1dof_one_2dof_coupling() {
         let clock = MockClock::new();
         let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
-        assembly.set_topology(TopologyPreset::One1DofOne2Dof);
+        assembly.set_coupling_mask(0x04);
+        assert_eq!(assembly.coupling_mask(), 0x04);
 
         let mut motors = [
             MockMotor::new(),
@@ -1009,10 +1008,11 @@ mod tests {
     }
 
     #[test]
-    fn test_actuator_assembly_two_1dof_one_2dof_topology() {
+    fn test_actuator_assembly_two_1dof_one_2dof_coupling() {
         let clock = MockClock::new();
         let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
-        assembly.set_topology(TopologyPreset::Two1DofOne2Dof);
+        assembly.set_coupling_mask(0x02);
+        assert_eq!(assembly.coupling_mask(), 0x02);
 
         let mut motors = [
             MockMotor::new(),
@@ -1051,6 +1051,79 @@ mod tests {
     }
 
     #[test]
+    fn test_actuator_assembly_single_pair_and_invalid_mask_clamp() {
+        let clock = MockClock::new();
+        let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
+        assembly.set_coupling_mask(0x01);
+        assert_eq!(assembly.coupling_mask(), 0x01);
+
+        let mut motors = [
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+        ];
+        let mut sensors = [
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+        ];
+        for j in assembly.joints.iter_mut() {
+            j.pid_p = 1.0;
+            j.gear_ratio = 1.0;
+        }
+        // Pair (0, 1): v_m0 = 2+0 = 2, v_m1 = 2-0 = 2. Others are 1-DOF.
+        assembly.set_joint_target(0, 2.0);
+        assembly.set_joint_target(1, 0.0);
+        assembly.set_joint_target(2, -1.5);
+        assembly.set_joint_target(3, 1.0);
+
+        clock.advance(1000);
+        assembly.step_all(&mut motors, &mut sensors, &clock);
+        assert!((motors[0].velocity - 2.0).abs() < 1e-4);
+        assert!((motors[1].velocity - 2.0).abs() < 1e-4);
+        assert!((motors[2].velocity - (-1.5)).abs() < 1e-4);
+        assert!((motors[3].velocity - 1.0).abs() < 1e-4);
+
+        // Overlapping bit 2 is cleared when bit 0 or bit 1 claims motor 1 or 2.
+        assembly.set_coupling_mask(0x05);
+        assert_eq!(assembly.coupling_mask(), 0x01);
+        assembly.set_coupling_mask(0x06);
+        assert_eq!(assembly.coupling_mask(), 0x02);
+        assembly.set_coupling_mask(0x07);
+        assert_eq!(assembly.coupling_mask(), 0x03);
+        assembly.set_coupling_mask(0x04);
+        assert_eq!(assembly.coupling_mask(), 0x04);
+        // Bits outside 0x07 are ignored entirely.
+        assembly.set_coupling_mask(0xF9);
+        assert_eq!(assembly.coupling_mask(), 0x01);
+        assembly.set_coupling_mask(0x08);
+        assert_eq!(assembly.coupling_mask(), 0x00);
+
+        // Clamped 0x05 still dispatches pair (0, 1) as a 2-DOF joint.
+        assembly.set_coupling_mask(0x05);
+        let mut motors2 = [
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+        ];
+        let mut sensors2 = [
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+        ];
+        clock.advance(1000);
+        assembly.step_all(&mut motors2, &mut sensors2, &clock);
+        assert!((motors2[0].velocity - 2.0).abs() < 1e-4);
+        assert!((motors2[1].velocity - 2.0).abs() < 1e-4);
+        assert!((motors2[2].velocity - (-1.5)).abs() < 1e-4);
+        assert!((motors2[3].velocity - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn test_actuator_assembly_sensor_remapping() {
         let clock = MockClock::new();
         let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
@@ -1083,7 +1156,7 @@ mod tests {
     #[test]
     fn test_actuator_assembly_flash_persistence() {
         let mut assembly = ActuatorAssembly::<4, 4>::new();
-        assembly.set_topology(TopologyPreset::Two2Dof);
+        assembly.set_coupling_mask(0x03);
         assembly.set_sensor_mapping(0, 3);
         assembly.set_sensor_mapping(1, 2);
 
@@ -1097,7 +1170,7 @@ mod tests {
         let mut restored_assembly = ActuatorAssembly::<4, 4>::new();
         restored_assembly.load_from_flash(&loaded_flash);
 
-        assert_eq!(restored_assembly.topology(), TopologyPreset::Two2Dof);
+        assert_eq!(restored_assembly.coupling_mask(), 0x03);
         assert_eq!(restored_assembly.topology.sensor_map[0], 3);
         assert_eq!(restored_assembly.topology.sensor_map[1], 2);
         assert_eq!(restored_assembly.motors[0].sensor_channel, 3);

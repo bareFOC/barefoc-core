@@ -1,57 +1,38 @@
-//! # assembly — multi-axis actuator assembly and dynamic topology manager
+//! # assembly — multi-axis actuator assembly and coupling-mask topology manager
 //!
 //! Provides [`ActuatorAssembly<M, S>`] managing $M$ motor channels and $S$ sensor channels
-//! across runtime-reconfigurable kinematic topologies ([`TopologyPreset`]).
+//! using a single coupling bitmask: every joint is either a 1-DOF joint or a 2-DOF
+//! coupled differential pair. No coarse topology-preset layer is involved.
 
 use crate::common::time::Clock;
 use crate::kinematics::actuator::motor::MotorControl;
 use crate::traits::sensor::Sensor;
 
-/// Predefined multi-axis kinematic topology presets.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopologyPreset {
-    /// 4 independent 1-DOF joint axes.
-    Four1Dof = 0,
-    /// 2 independent 2-DOF coupled differential joint pairs ([0, 1] and [2, 3]).
-    Two2Dof = 1,
-    /// 1 1-DOF joint (motor 0) and 1 2-DOF differential joint pair (motors 1 and 2).
-    One1DofOne2Dof = 2,
-    /// 2 1-DOF joints (motors 0 and 1) and 1 2-DOF differential joint pair (motors 2 and 3).
-    Two1DofOne2Dof = 3,
-    /// Custom topology mapping driven by coupling bitmask.
-    Custom = 0xFF,
-}
-
-impl TopologyPreset {
-    /// Convert raw `u8` into `TopologyPreset`.
-    pub fn from_u8(val: u8) -> Self {
-        match val {
-            0 => TopologyPreset::Four1Dof,
-            1 => TopologyPreset::Two2Dof,
-            2 => TopologyPreset::One1DofOne2Dof,
-            3 => TopologyPreset::Two1DofOne2Dof,
-            _ => TopologyPreset::Custom,
-        }
+/// Clamp a raw coupling mask to the three supported 2-DOF pair bits.
+///
+/// Bits 0 (`(0, 1)`) and 1 (`(2, 3)`) claim disjoint motors. Bit 2 (`(1, 2)`)
+/// overlaps both, so it is cleared whenever either of the other bits is set.
+fn clamp_coupling_mask(mask: u8) -> u8 {
+    let mut mask = mask & 0x07;
+    if (mask & 0x04) != 0 && (mask & 0x03) != 0 {
+        mask &= !0x04;
     }
+    mask
 }
 
-/// Flash-serializable configuration structure for topology and sensor mapping.
+/// Flash-serializable configuration structure for joint coupling and sensor mapping.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopologyConfig {
-    /// Active topology preset.
-    pub preset: TopologyPreset,
     /// Routing map assigning sensor channel indices to motor/joint indices.
     pub sensor_map: [u8; 4],
-    /// Coupling bitmask indicating coupled 2-DOF motor pairs.
+    /// Coupling bitmask indicating coupled 2-DOF motor pairs (bits `0x01`, `0x02`, `0x04`).
     pub coupling_mask: u8,
 }
 
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {
-            preset: TopologyPreset::Four1Dof,
             sensor_map: [0, 1, 2, 3],
             coupling_mask: 0x00,
         }
@@ -59,21 +40,19 @@ impl Default for TopologyConfig {
 }
 
 impl TopologyConfig {
-    /// Serialize configuration to a 6-byte raw array.
-    pub fn to_bytes(&self) -> [u8; 6] {
-        let mut b = [0u8; 6];
-        b[0] = self.preset as u8;
-        b[1..5].copy_from_slice(&self.sensor_map);
-        b[5] = self.coupling_mask;
+    /// Serialize configuration to a 5-byte raw array (`sensor_map` then `coupling_mask`).
+    pub fn to_bytes(&self) -> [u8; 5] {
+        let mut b = [0u8; 5];
+        b[0..4].copy_from_slice(&self.sensor_map);
+        b[4] = self.coupling_mask;
         b
     }
 
-    /// Deserialize configuration from a 6-byte raw array.
-    pub fn from_bytes(bytes: &[u8; 6]) -> Self {
+    /// Deserialize configuration from a 5-byte raw array.
+    pub fn from_bytes(bytes: &[u8; 5]) -> Self {
         Self {
-            preset: TopologyPreset::from_u8(bytes[0]),
-            sensor_map: [bytes[1], bytes[2], bytes[3], bytes[4]],
-            coupling_mask: bytes[5],
+            sensor_map: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            coupling_mask: bytes[4],
         }
     }
 }
@@ -213,14 +192,12 @@ impl JointPidState {
 /// Multi-axis actuator assembly supervisor managing $M$ motor channels and $S$ sensor channels.
 ///
 /// Coordinates inner high-speed motor commutation loops with outer cascaded joint position loops,
-/// multiplexes sensor channels, and dynamically schedules 1-DOF and 2-DOF coupled differential
-/// kinematics across configurable topology presets.
+/// multiplexes sensor channels, and schedules 1-DOF and 2-DOF coupled differential
+/// kinematics from the active coupling bitmask.
 pub struct ActuatorAssembly<const M: usize = 4, const S: usize = 4> {
     /// Measured DC bus voltage in Volts.
     pub vbus_voltage: f32,
-    /// Active topology preset mode (0=Four1Dof, 1=Two2Dof, 2=One1DofOne2Dof, 3=Two1DofOne2Dof, 0xFF=Custom).
-    pub topology_mode: u8,
-    /// Active topology configuration (preset, sensor map, coupling mask).
+    /// Active topology configuration (sensor map and coupling bitmask).
     pub topology: TopologyConfig,
     /// Per-motor axis telemetry and control targets.
     pub motors: [MotorAxisTelemetry; M],
@@ -256,7 +233,6 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
 
         Self {
             vbus_voltage: 0.0,
-            topology_mode: TopologyPreset::Four1Dof as u8,
             topology: TopologyConfig::default(),
             motors,
             joints: [JointTelemetry::default(); M],
@@ -275,37 +251,26 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         self
     }
 
-    /// Switch active kinematics topology preset.
-    pub fn set_topology(&mut self, preset: TopologyPreset) {
-        self.topology.preset = preset;
-        self.topology_mode = preset as u8;
-        match preset {
-            TopologyPreset::Four1Dof => {
-                self.topology.coupling_mask = 0x00;
-            }
-            TopologyPreset::Two2Dof => {
-                self.topology.coupling_mask = 0x03;
-            }
-            TopologyPreset::One1DofOne2Dof => {
-                self.topology.coupling_mask = 0x04;
-            }
-            TopologyPreset::Two1DofOne2Dof => {
-                self.topology.coupling_mask = 0x02;
-            }
-            TopologyPreset::Custom => {}
-        }
+    /// Set the active coupling bitmask, clamping to valid 2-DOF pair bits.
+    ///
+    /// Bit 0 (`0x01`) couples motors `(0, 1)`, bit 1 (`0x02`) couples `(2, 3)`,
+    /// and bit 2 (`0x04`) couples `(1, 2)`. The overlapping bit 2 is cleared
+    /// when bit 0 or bit 1 is also set.
+    pub fn set_coupling_mask(&mut self, mask: u8) {
+        self.topology.coupling_mask = clamp_coupling_mask(mask);
     }
 
-    /// Get active kinematics topology preset.
+    /// Get the active coupling bitmask.
     #[inline]
-    pub fn topology(&self) -> TopologyPreset {
-        self.topology.preset
+    pub fn coupling_mask(&self) -> u8 {
+        self.topology.coupling_mask
     }
 
     /// Set full topology configuration including sensor map and coupling bitmask.
     pub fn set_topology_config(&mut self, config: TopologyConfig) {
+        let mut config = config;
+        config.coupling_mask = clamp_coupling_mask(config.coupling_mask);
         self.topology = config;
-        self.topology_mode = config.preset as u8;
         for (i, &s) in config.sensor_map.iter().enumerate().take(M) {
             self.motors[i].sensor_channel = s;
         }
@@ -465,7 +430,11 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         }
     }
 
-    /// Execute medium-speed outer joint position loop based on active topology.
+    /// Execute medium-speed outer joint position loop based on the coupling bitmask.
+    ///
+    /// Bit 0 couples `(0, 1)`, bit 1 couples `(2, 3)`, and bit 2 couples `(1, 2)`
+    /// as 2-DOF joints. Every motor not claimed by an active bit runs as an
+    /// independent 1-DOF joint.
     pub fn step_outer<MOT, C>(
         &mut self,
         motors: &mut [MOT],
@@ -475,71 +444,28 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         MOT: MotorControl<C>,
         C: Clock,
     {
-        match self.topology.preset {
-            TopologyPreset::Four1Dof => {
-                for i in 0..M.min(motors.len()) {
-                    self.step_1dof_joint(i, i, motors, clock);
-                }
-            }
-            TopologyPreset::Two2Dof => {
-                if M >= 2 && motors.len() >= 2 {
-                    self.step_2dof_pair(0, 1, 0, 1, motors, clock);
-                }
-                if M >= 4 && motors.len() >= 4 {
-                    self.step_2dof_pair(2, 3, 2, 3, motors, clock);
-                }
-            }
-            TopologyPreset::One1DofOne2Dof => {
-                if M >= 1 && !motors.is_empty() {
-                    self.step_1dof_joint(0, 0, motors, clock);
-                }
-                if M >= 3 && motors.len() >= 3 {
-                    self.step_2dof_pair(1, 2, 1, 2, motors, clock);
-                }
-                if M >= 4 && motors.len() >= 4 {
-                    self.step_1dof_joint(3, 3, motors, clock);
-                }
-            }
-            TopologyPreset::Two1DofOne2Dof => {
-                if M >= 1 && !motors.is_empty() {
-                    self.step_1dof_joint(0, 0, motors, clock);
-                }
-                if M >= 2 && motors.len() >= 2 {
-                    self.step_1dof_joint(1, 1, motors, clock);
-                }
-                if M >= 4 && motors.len() >= 4 {
-                    self.step_2dof_pair(2, 3, 2, 3, motors, clock);
-                }
-            }
-            TopologyPreset::Custom => {
-                // Dispatch based on coupling bitmask:
-                // Bit 0: pair (0, 1) coupled
-                // Bit 1: pair (2, 3) coupled
-                // Bit 2: pair (1, 2) coupled
-                let mask = self.topology.coupling_mask;
-                let mut handled = [false; M];
+        let mask = self.topology.coupling_mask;
+        let mut handled = [false; M];
 
-                if (mask & 0x01) != 0 && M >= 2 && motors.len() >= 2 {
-                    self.step_2dof_pair(0, 1, 0, 1, motors, clock);
-                    handled[0] = true;
-                    handled[1] = true;
-                }
-                if (mask & 0x02) != 0 && M >= 4 && motors.len() >= 4 {
-                    self.step_2dof_pair(2, 3, 2, 3, motors, clock);
-                    handled[2] = true;
-                    handled[3] = true;
-                }
-                if (mask & 0x04) != 0 && M >= 3 && motors.len() >= 3 && !handled[1] && !handled[2] {
-                    self.step_2dof_pair(1, 2, 1, 2, motors, clock);
-                    handled[1] = true;
-                    handled[2] = true;
-                }
+        if (mask & 0x01) != 0 && M >= 2 && motors.len() >= 2 {
+            self.step_2dof_pair(0, 1, 0, 1, motors, clock);
+            handled[0] = true;
+            handled[1] = true;
+        }
+        if (mask & 0x02) != 0 && M >= 4 && motors.len() >= 4 {
+            self.step_2dof_pair(2, 3, 2, 3, motors, clock);
+            handled[2] = true;
+            handled[3] = true;
+        }
+        if (mask & 0x04) != 0 && M >= 3 && motors.len() >= 3 && !handled[1] && !handled[2] {
+            self.step_2dof_pair(1, 2, 1, 2, motors, clock);
+            handled[1] = true;
+            handled[2] = true;
+        }
 
-                for i in 0..M.min(motors.len()) {
-                    if !handled[i] {
-                        self.step_1dof_joint(i, i, motors, clock);
-                    }
-                }
+        for i in 0..M.min(motors.len()) {
+            if !handled[i] {
+                self.step_1dof_joint(i, i, motors, clock);
             }
         }
     }

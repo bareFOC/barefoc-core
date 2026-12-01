@@ -77,7 +77,7 @@ impl ControlTable {
 
         self.write_u8(REG_OPERATING_MODE, OperatingMode::Position as u8);
         self.write_u8(REG_SECONDARY_ID, 0xFD);
-        self.write_u8(REG_TOPOLOGY_PRESET, TopologyPreset::Independent4x1Dof as u8);
+        // 0xE2 is reserved; 0xE3 defaults to all axes independent 1-DOF.
         self.write_u8(REG_COUPLING_MASK, 0x00);
 
         // Soft Limits & Protection
@@ -696,20 +696,21 @@ impl ControlTable {
         self.write_u8(REG_OPERATING_MODE, mode as u8);
     }
 
-    pub fn topology_preset(&self) -> TopologyPreset {
-        TopologyPreset::try_from(self.read_u8(REG_TOPOLOGY_PRESET))
-            .unwrap_or(TopologyPreset::Independent4x1Dof)
-    }
-
-    pub fn set_topology_preset(&mut self, preset: TopologyPreset) {
-        self.write_u8(REG_TOPOLOGY_PRESET, preset as u8);
-    }
-
+    /// Read the kinematics coupling bitmask from `REG_COUPLING_MASK` (`0xE3`).
     pub fn coupling_mask(&self) -> u8 {
         self.read_u8(REG_COUPLING_MASK)
     }
 
+    /// Write the kinematics coupling bitmask to `0xE3`, clamping to valid pair bits.
+    ///
+    /// Bit 0 (`0x01`) couples `(0, 1)`, bit 1 (`0x02`) couples `(2, 3)`, and
+    /// bit 2 (`0x04`) couples `(1, 2)` as 2-DOF joints. The overlapping bit 2
+    /// is cleared when bit 0 or bit 1 is set; bits above `0x07` are ignored.
     pub fn set_coupling_mask(&mut self, mask: u8) {
+        let mut mask = mask & 0x07;
+        if (mask & 0x04) != 0 && (mask & 0x03) != 0 {
+            mask &= !0x04;
+        }
         self.write_u8(REG_COUPLING_MASK, mask);
     }
 

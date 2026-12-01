@@ -114,10 +114,9 @@ use super::*;
         assert_eq!(table.operating_mode(), OperatingMode::MultiTurnPosition);
         assert_eq!(table.read_u8(REG_OPERATING_MODE), 3);
 
-        // Topology preset
-        assert_eq!(table.topology_preset(), TopologyPreset::Independent4x1Dof);
-        table.set_topology_preset(TopologyPreset::Differential2x2Dof);
-        assert_eq!(table.topology_preset(), TopologyPreset::Differential2x2Dof);
+        // 0xE2 is reserved; 0xE3 defaults to all-independent 1-DOF joints.
+        assert_eq!(table.read_u8(0xE2), 0);
+        assert_eq!(table.coupling_mask(), 0x00);
     }
 
     #[test]
@@ -1029,4 +1028,42 @@ use super::*;
         assert_eq!(restored.sensor_range(), 0);
         assert_eq!(restored.sensor_averaging(), 3);
         assert!(restored.sensor_crc_enable());
+    }
+
+    #[test]
+    fn test_coupling_mask_register_roundtrip_and_clamping() {
+        let mut table = ControlTable::new();
+        assert_eq!(REG_COUPLING_MASK, 0xE3);
+        assert_eq!(table.coupling_mask(), 0x00);
+
+        for mask in [0x01u8, 0x02, 0x03, 0x04] {
+            table.set_coupling_mask(mask);
+            assert_eq!(table.coupling_mask(), mask);
+            assert_eq!(table.read_u8(REG_COUPLING_MASK), mask);
+        }
+
+        // Overlapping bit 2 is cleared when bit 0 or bit 1 is set.
+        table.set_coupling_mask(0x05);
+        assert_eq!(table.coupling_mask(), 0x01);
+        table.set_coupling_mask(0x06);
+        assert_eq!(table.coupling_mask(), 0x02);
+        table.set_coupling_mask(0x07);
+        assert_eq!(table.coupling_mask(), 0x03);
+        // Bits outside 0x07 are ignored.
+        table.set_coupling_mask(0xF0);
+        assert_eq!(table.coupling_mask(), 0x00);
+    }
+
+    #[test]
+    fn test_reserved_0xe2_untouched_by_coupling_writes() {
+        let mut table = ControlTable::new();
+        assert_eq!(table.read_u8(0xE2), 0);
+
+        table.set_coupling_mask(0x03);
+        assert_eq!(table.read_u8(0xE2), 0);
+        assert_eq!(table.read_u8(REG_COUPLING_MASK), 0x03);
+
+        table.load_factory_defaults();
+        assert_eq!(table.read_u8(0xE2), 0);
+        assert_eq!(table.coupling_mask(), 0x00);
     }

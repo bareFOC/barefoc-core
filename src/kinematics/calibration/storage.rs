@@ -8,8 +8,8 @@ use crate::kinematics::assembly::TopologyConfig;
 /// Magic signature for BareFOC kinematics configuration block ("BFOC").
 pub const FLASH_MAGIC: u32 = 0x4246_4F43;
 
-/// Current storage schema version.
-pub const FLASH_VERSION: u16 = 1;
+/// Current storage schema version (bumped for the 5-byte `TopologyConfig` layout).
+pub const FLASH_VERSION: u16 = 2;
 
 /// Storage errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +52,10 @@ pub struct FlashCalibrationData {
     pub lut_mot_max: f32,
     /// Number of points in LUT table.
     pub lut_points: u16,
-    /// Multi-axis topology preset and sensor routing configuration.
+    /// Multi-axis coupling bitmask and sensor routing configuration (5 bytes at `42..47`).
     pub topology: TopologyConfig,
-    /// Reserved padding bytes for future expansion and alignment.
-    pub reserved: [u8; 12],
+    /// Reserved padding bytes for future expansion and alignment (`47..60`).
+    pub reserved: [u8; 13],
     /// CRC32 checksum over the preceding 60 bytes.
     pub checksum: u32,
 }
@@ -76,7 +76,7 @@ impl Default for FlashCalibrationData {
             lut_mot_max: 0.0,
             lut_points: 0,
             topology: TopologyConfig::default(),
-            reserved: [0u8; 12],
+            reserved: [0u8; 13],
             checksum: 0,
         };
         data.checksum = data.compute_checksum();
@@ -141,8 +141,8 @@ impl FlashCalibrationData {
         buf[32..36].copy_from_slice(&self.lut_mot_min.to_le_bytes());
         buf[36..40].copy_from_slice(&self.lut_mot_max.to_le_bytes());
         buf[40..42].copy_from_slice(&self.lut_points.to_le_bytes());
-        buf[42..48].copy_from_slice(&self.topology.to_bytes());
-        buf[48..60].copy_from_slice(&self.reserved);
+        buf[42..47].copy_from_slice(&self.topology.to_bytes());
+        buf[47..60].copy_from_slice(&self.reserved);
         buf[60..64].copy_from_slice(&self.checksum.to_le_bytes());
         buf
     }
@@ -164,11 +164,11 @@ impl FlashCalibrationData {
         let lut_mot_min = f32::from_le_bytes(bytes[32..36].try_into().unwrap());
         let lut_mot_max = f32::from_le_bytes(bytes[36..40].try_into().unwrap());
         let lut_points = u16::from_le_bytes(bytes[40..42].try_into().unwrap());
-        let mut top_bytes = [0u8; 6];
-        top_bytes.copy_from_slice(&bytes[42..48]);
+        let mut top_bytes = [0u8; 5];
+        top_bytes.copy_from_slice(&bytes[42..47]);
         let topology = TopologyConfig::from_bytes(&top_bytes);
-        let mut reserved = [0u8; 12];
-        reserved.copy_from_slice(&bytes[48..60]);
+        let mut reserved = [0u8; 13];
+        reserved.copy_from_slice(&bytes[47..60]);
         let checksum = u32::from_le_bytes(bytes[60..64].try_into().unwrap());
 
         let data = Self {
