@@ -1141,3 +1141,32 @@ use super::*;
         assert_eq!(table.sensor_type(0), SensorType::None);
         assert_eq!(table.sensor_bus_addr(0), 0);
     }
+
+    #[test]
+    fn test_sensor_slot_lock_and_supported_mask_enforcement() {
+        let mut table = ControlTable::new();
+
+        // Slot 0: locked onboard MT6701
+        table.configure_sensor_slot(0, SensorType::Mt6701, SensorType::Mt6701.bit(), false);
+        assert!(table.is_sensor_slot_locked(0));
+        assert_eq!(table.sensor_type(0), SensorType::Mt6701);
+        assert!(!table.set_sensor_type(0, SensorType::Tmag5273));
+        assert!(!table.set_sensor_type(0, SensorType::None));
+        assert_eq!(table.sensor_type(0), SensorType::Mt6701);
+        assert!(!table.set_motor_sensor_type(0, SensorType::As5600 as u8));
+        assert_eq!(table.sensor_type(0), SensorType::Mt6701);
+
+        // Slot 1: runtime-configurable I2C connector
+        let i2c_mask = SensorType::default_mask_for_protocol("i2c");
+        table.configure_sensor_slot(1, SensorType::Tmag5273, i2c_mask, true);
+        assert!(!table.is_sensor_slot_locked(1));
+        assert_eq!(table.sensor_type(1), SensorType::Tmag5273);
+        assert!(table.set_sensor_type(1, SensorType::As5600));
+        assert_eq!(table.sensor_type(1), SensorType::As5600);
+        // SPI sensor rejected on I2C slot
+        assert!(!table.set_sensor_type(1, SensorType::Mt6701));
+        assert_eq!(table.sensor_type(1), SensorType::As5600);
+        // Clearing to None allowed on unlocked slot
+        assert!(table.set_sensor_type(1, SensorType::None));
+        assert_eq!(table.sensor_type(1), SensorType::None);
+    }

@@ -4,12 +4,16 @@ use super::registers::*;
 #[derive(Clone, Copy)]
 pub struct ControlTable {
     bytes: [u8; CONTROL_TABLE_SIZE],
+    /// Per-slot read-only capability bitmasks (bits 0..14 = `1 << SensorType as u8`,
+    /// bit 15 = [`SENSOR_MASK_LOCKED_BIT`] when `!runtime_configurable`).
+    sensor_supported_masks: [u16; 4],
 }
 
 impl Default for ControlTable {
     fn default() -> Self {
         let mut table = Self {
             bytes: [0u8; CONTROL_TABLE_SIZE],
+            sensor_supported_masks: [0x7FFF; 4],
         };
         table.load_factory_defaults();
         table
@@ -36,6 +40,7 @@ impl ControlTable {
     pub const fn empty() -> Self {
         Self {
             bytes: [0u8; CONTROL_TABLE_SIZE],
+            sensor_supported_masks: [0x7FFF; 4],
         }
     }
 
@@ -47,6 +52,7 @@ impl ControlTable {
     /// Reset all EEPROM and RAM parameters to factory defaults.
     pub fn load_factory_defaults(&mut self) {
         self.bytes.fill(0);
+        self.sensor_supported_masks = [0x7FFF; 4];
 
         // EEPROM Identification
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
@@ -510,11 +516,14 @@ impl ControlTable {
         }
     }
 
-    /// Set sensor type (u8: 0=Default Onboard, 1=AS5600, 2=MT6701, 3=ABZ) for motor `index` (0..3).
-    pub fn set_motor_sensor_type(&mut self, index: usize, val: u8) {
-        if let Some(base) = Self::motor_base(index) {
-            self.write_u8(base + REG_MOTORx_SENSOR_TYPE, val);
-        }
+    /// Set sensor type (`SensorType as u8`) for motor `index` (`0..4`).
+    /// Returns `false` if the slot is locked, `val` is not a valid `SensorType`,
+    /// or `val` is outside the slot's `supported_mask`.
+    pub fn set_motor_sensor_type(&mut self, index: usize, val: u8) -> bool {
+        let Ok(ty) = SensorType::try_from(val) else {
+            return false;
+        };
+        self.set_sensor_type(index, ty)
     }
 
     /// Read voltage alignment magnitude (f32, V) for motor `index` (0..3).
@@ -1295,6 +1304,55 @@ impl ControlTable {
         self.write_u8(REG_SENSOR_OFFSET_2, offset as u8);
     }
 
+    /// Read the raw `Sensor{slot}SupportedMask` (`u16` including [`SENSOR_MASK_LOCKED_BIT`]).
+    pub fn sensor_supported_mask(&self, slot: usize) -> u16 {
+        self.sensor_supported_masks.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Set the raw `Sensor{slot}SupportedMask` (`u16` including [`SENSOR_MASK_LOCKED_BIT`]).
+    pub fn set_sensor_supported_mask(&mut self, slot: usize, mask: u16) {
+        if let Some(entry) = self.sensor_supported_masks.get_mut(slot) {
+            *entry = mask;
+        }
+    }
+
+    /// Returns `true` when `slot` (`0..4`) is locked (`!runtime_configurable`).
+    pub fn is_sensor_slot_locked(&self, slot: usize) -> bool {
+        let raw = self.sensor_supported_mask(slot);
+        !decode_slot_supported_mask(raw).1
+    }
+
+    /// Seed a sensor slot's capability mask, lock state, and default [`SensorType`]
+    /// from BSP metadata (`SENSOR_SLOTS[slot]`).
+    ///
+    /// When `runtime_configurable == false`, the slot's active `SensorType` is forced
+    /// to `default_type` even if stale EEPROM contained another value.
+    /// When `runtime_configurable == true`, if the current EEPROM `SensorType` is
+    /// `None` or outside `supported_mask`, it is seeded to `default_type`.
+    pub fn configure_sensor_slot(
+        &mut self,
+        slot: usize,
+        default_type: SensorType,
+        supported_mask: u16,
+        runtime_configurable: bool,
+    ) {
+        if slot >= 4 {
+            return;
+        }
+        let encoded = encode_slot_supported_mask(supported_mask, runtime_configurable);
+        self.sensor_supported_masks[slot] = encoded;
+        if let Some(off) = reg_sensor_type(slot) {
+            if !runtime_configurable {
+                self.write_u8(off, default_type as u8);
+            } else {
+                let current = self.sensor_type(slot);
+                if current == SensorType::None || (supported_mask & current.bit()) == 0 {
+                    self.write_u8(off, default_type as u8);
+                }
+            }
+        }
+    }
+
     /// Read the runtime [`SensorType`] for sensor slot `slot` (`0..4`).
     pub fn sensor_type(&self, slot: usize) -> SensorType {
         reg_sensor_type(slot)
@@ -1303,10 +1361,24 @@ impl ControlTable {
     }
 
     /// Set the runtime [`SensorType`] for sensor slot `slot` (`0..4`) in EEPROM.
-    pub fn set_sensor_type(&mut self, slot: usize, sensor_type: SensorType) {
-        if let Some(off) = reg_sensor_type(slot) {
-            self.write_u8(off, sensor_type as u8);
+    ///
+    /// Rejects writes (returns `false`) when the slot is out of range, locked
+    /// (`!runtime_configurable`), or when `sensor_type != SensorType::None` and
+    /// its bit is not set in `supported_mask`.
+    pub fn set_sensor_type(&mut self, slot: usize, sensor_type: SensorType) -> bool {
+        let Some(off) = reg_sensor_type(slot) else {
+            return false;
+        };
+        let (supported_mask, runtime_configurable) =
+            decode_slot_supported_mask(self.sensor_supported_mask(slot));
+        if !runtime_configurable {
+            return self.sensor_type(slot) == sensor_type;
         }
+        if sensor_type != SensorType::None && (supported_mask & sensor_type.bit()) == 0 {
+            return false;
+        }
+        self.write_u8(off, sensor_type as u8);
+        true
     }
 
     /// Read the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`).

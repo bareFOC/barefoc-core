@@ -2,17 +2,19 @@
 
 pub use barefoc_registers::offsets::*;
 pub use barefoc_registers::{
-    capabilities, decode_scan_freq_hz, encode_scan_freq_hz, error_flags, error_flags_ext,
-    reg_scan_sensor, reg_sensor_bus_addr, reg_sensor_type, FaultRecord, OperatingMode, SensorType,
-    ThermalReadings, ThermalZone, BAREBOOT_MAILBOX_TOKEN, CMD_BOOTLOADER_REBOOT, CMD_CALIB_ALIGN,
-    CMD_CALIB_SAVE, CMD_CALIB_SET_ORIGIN, CMD_CALIB_SWEEP, CMD_FACTORY_RESET,
+    capabilities, decode_scan_freq_hz, decode_slot_supported_mask, encode_scan_freq_hz,
+    encode_slot_supported_mask, error_flags, error_flags_ext, reg_scan_sensor, reg_sensor_bus_addr,
+    reg_sensor_supported_mask, reg_sensor_type, FaultRecord, OperatingMode, SensorTransport,
+    SensorType, ThermalReadings, ThermalZone, BAREBOOT_MAILBOX_TOKEN, CMD_BOOTLOADER_REBOOT,
+    CMD_CALIB_ALIGN, CMD_CALIB_SAVE, CMD_CALIB_SET_ORIGIN, CMD_CALIB_SWEEP, CMD_FACTORY_RESET,
     CMD_REBOOT_BOOTLOADER, CMD_RUN_CALIBRATION, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS,
     CONTROL_TABLE_SIZE, CROSS_RESET_MAILBOX_TOKEN, DEFAULT_PWM_FREQUENCY_HZ, EEPROM_AREA_SIZE,
     FAULT_HISTORY_SLOTS, FAULT_RECORD_SIZE, MAX_PWM_FREQUENCY_HZ, MIN_PWM_FREQUENCY_HZ,
     MOTOR_BANK_START, MOTOR_SLOT_SIZE, RAM_AREA_SIZE, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
-    SENSOR_TYPE_AS5047P, SENSOR_TYPE_AS5048A, SENSOR_TYPE_AS5600, SENSOR_TYPE_DEFAULT,
-    SENSOR_TYPE_GENERIC_SSI, SENSOR_TYPE_MT6701, SENSOR_TYPE_NONE, SENSOR_TYPE_TMAG5273,
-    TABLE_SIZE,
+    SENSOR_MASK_LOCKED_BIT, SENSOR_TYPE_AS5047P, SENSOR_TYPE_AS5048A, SENSOR_TYPE_AS5048B,
+    SENSOR_TYPE_AS5600, SENSOR_TYPE_DEFAULT, SENSOR_TYPE_GENERIC_SSI, SENSOR_TYPE_HALL,
+    SENSOR_TYPE_MA730, SENSOR_TYPE_MT6701, SENSOR_TYPE_NONE, SENSOR_TYPE_QEI,
+    SENSOR_TYPE_TMAG5273, SENSOR_TYPE_VIRTUAL, TABLE_SIZE,
 };
 
 /// Write the cross-reset SRAM mailbox cookie (`0x5984E3FA6CA1589B`) to the specified address.
