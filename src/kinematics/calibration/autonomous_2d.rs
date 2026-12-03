@@ -116,6 +116,18 @@ pub fn recover_absolute_once<T: Transmission<2, 2>>(
     tx.forward(&unwrapped)
 }
 
+/// Active phase of the non-blocking 2-DOF star-scan state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StarPhase {
+    Idle,
+    CentroidPosAlpha,
+    CentroidNegAlpha,
+    CentroidPosBeta,
+    CentroidNegBeta,
+    RetractToCenter { next_ray: u8 },
+    ProbeRay { ray: u8 },
+}
+
 /// Autonomous 2-DOF calibrator and Freedrive perimeter tracer.
 pub struct Autonomous2DCalibrator<const K: usize> {
     pub config: Calib2DConfig,
@@ -126,6 +138,20 @@ pub struct Autonomous2DCalibrator<const K: usize> {
     freedrive_center: [f32; 2],
     freedrive_r_max: [f32; K],
     freedrive_active: bool,
+    star_phase: StarPhase,
+    star_j_start: [f32; 2],
+    star_p_pos_a: [f32; 2],
+    star_p_pos_b: [f32; 2],
+    star_center: [f32; 2],
+    star_m_zero: [f32; 2],
+    star_m_min: [f32; 2],
+    star_m_max: [f32; 2],
+    star_r_max: [f32; K],
+    ray_start_us: u32,
+    ray_last_us: u32,
+    ray_r: f32,
+    ray_stall_cnt: usize,
+    ray_prev_j: [f32; 2],
 }
 
 impl<const K: usize> Autonomous2DCalibrator<K> {
@@ -140,6 +166,20 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             freedrive_center: [0.0, 0.0],
             freedrive_r_max: [0.0; K],
             freedrive_active: false,
+            star_phase: StarPhase::Idle,
+            star_j_start: [0.0, 0.0],
+            star_p_pos_a: [0.0, 0.0],
+            star_p_pos_b: [0.0, 0.0],
+            star_center: [0.0, 0.0],
+            star_m_zero: [0.0, 0.0],
+            star_m_min: [0.0, 0.0],
+            star_m_max: [0.0, 0.0],
+            star_r_max: [0.0; K],
+            ray_start_us: 0,
+            ray_last_us: 0,
+            ray_r: 0.0,
+            ray_stall_cnt: 0,
+            ray_prev_j: [0.0, 0.0],
         }
     }
 
@@ -156,6 +196,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             CalibCommand::Abort => {
                 self.aborted = true;
                 self.freedrive_active = false;
+                self.star_phase = StarPhase::Idle;
                 self.state = CalibState::Idle;
                 self.progress = 0;
                 Ok(self.state)
@@ -163,6 +204,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             CalibCommand::Reset => {
                 self.aborted = false;
                 self.freedrive_active = false;
+                self.star_phase = StarPhase::Idle;
                 self.state = CalibState::Idle;
                 self.progress = 0;
                 self.current_ray = 0;
@@ -398,6 +440,271 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         })
     }
 
+    /// Returns `true` if a non-blocking star scan is currently in progress.
+    #[inline]
+    pub fn is_star_scan_active(&self) -> bool {
+        self.star_phase != StarPhase::Idle
+    }
+
+    /// Returns `true` if Freedrive perimeter tracing is currently active.
+    #[inline]
+    pub fn is_freedrive_active(&self) -> bool {
+        self.freedrive_active
+    }
+
+    /// Number of polar sectors populated so far during Freedrive tracing (`0..=K`).
+    #[inline]
+    pub fn freedrive_populated_count(&self) -> u8 {
+        self.freedrive_r_max.iter().filter(|&&r| r > 0.0).count() as u8
+    }
+
+    /// Initialize a non-blocking 2-DOF centroid + $K$-ray star-domain boundary scan.
+    ///
+    /// Call [`Self::step_star_scan`] once per control-loop tick until it returns `Ok(Some(_))`.
+    pub fn start_star_scan<T: Transmission<2, 2>>(
+        &mut self,
+        init_m: [f32; 2],
+        tx: &T,
+        now_us: u32,
+    ) -> Result<(), CalibrationError> {
+        if K < 4 {
+            return Err(CalibrationError::InvalidLimits);
+        }
+        self.aborted = false;
+        self.freedrive_active = false;
+        self.state = CalibState::Running;
+        self.progress = 5;
+        self.current_ray = 0;
+        self.star_m_min = init_m;
+        self.star_m_max = init_m;
+        self.star_j_start = tx.forward(&init_m);
+        self.star_p_pos_a = self.star_j_start;
+        self.star_p_pos_b = self.star_j_start;
+        self.star_center = self.star_j_start;
+        self.star_m_zero = init_m;
+        self.star_r_max = [0.0; K];
+        self.init_ray_probe(now_us, self.star_j_start);
+        self.star_phase = StarPhase::CentroidPosAlpha;
+        Ok(())
+    }
+
+    #[inline]
+    fn init_ray_probe(&mut self, now_us: u32, cur_j: [f32; 2]) {
+        self.ray_start_us = now_us;
+        self.ray_last_us = now_us;
+        self.ray_r = 0.0;
+        self.ray_stall_cnt = 0;
+        self.ray_prev_j = cur_j;
+    }
+
+    #[inline(never)]
+    fn step_ray_tick<M1, M2, T, C>(
+        &mut self,
+        m1: &mut M1,
+        m2: &mut M2,
+        tx: &T,
+        clock: &C,
+        origin: [f32; 2],
+        ux: f32,
+        uy: f32,
+    ) -> Result<Option<[f32; 2]>, CalibrationError>
+    where
+        M1: MotorControl<C>,
+        M2: MotorControl<C>,
+        T: Transmission<2, 2>,
+        C: Clock,
+    {
+        if self.aborted {
+            self.star_phase = StarPhase::Idle;
+            self.state = CalibState::Idle;
+            return Err(CalibrationError::InvalidState);
+        }
+        let now = clock.now_us();
+        if now.wrapping_sub(self.ray_start_us) > self.config.timeout_us {
+            self.star_phase = StarPhase::Idle;
+            self.state = CalibState::Error;
+            return Err(CalibrationError::StallTimeout);
+        }
+
+        let dt = (now.wrapping_sub(self.ray_last_us) as f32 * 1e-6).max(1e-4);
+        self.ray_last_us = now;
+        self.ray_r = (self.ray_r + self.config.sweep_velocity * dt).min(self.config.max_radius);
+
+        let target = [origin[0] + self.ray_r * ux, origin[1] + self.ray_r * uy];
+        let mot_cmd = tx.inverse(&target);
+        m1.move_motor(mot_cmd[0], clock);
+        m2.move_motor(mot_cmd[1], clock);
+        m1.loop_foc(clock);
+        m2.loop_foc(clock);
+
+        let ma = [m1.shaft_angle(), m2.shaft_angle()];
+        for i in 0..2 {
+            if ma[i] < self.star_m_min[i] {
+                self.star_m_min[i] = ma[i];
+            }
+            if ma[i] > self.star_m_max[i] {
+                self.star_m_max[i] = ma[i];
+            }
+        }
+
+        let cur_j = tx.forward(&ma);
+        let dx = cur_j[0] - self.ray_prev_j[0];
+        let dy = cur_j[1] - self.ray_prev_j[1];
+        let step_dist = libm::sqrtf(dx * dx + dy * dy);
+        let vel = step_dist / dt;
+        self.ray_prev_j = cur_j;
+
+        if vel.abs() < self.config.stall_vel_threshold {
+            self.ray_stall_cnt += 1;
+            if self.ray_stall_cnt >= self.config.stall_confirm_samples {
+                return Ok(Some(cur_j));
+            }
+        } else {
+            self.ray_stall_cnt = 0;
+        }
+
+        if self.ray_r >= self.config.max_radius && self.ray_stall_cnt == 0 {
+            return Ok(Some(cur_j));
+        }
+
+        Ok(None)
+    }
+
+    /// Advance the non-blocking star scan by one control-loop tick.
+    ///
+    /// Returns `Ok(None)` while probing/retracting, or `Ok(Some(Calib2DResult))` on completion.
+    pub fn step_star_scan<M1, M2, T, C>(
+        &mut self,
+        m1: &mut M1,
+        m2: &mut M2,
+        tx: &T,
+        clock: &C,
+        has_sensor_2d: bool,
+    ) -> Result<Option<Calib2DResult<K>>, CalibrationError>
+    where
+        M1: MotorControl<C>,
+        M2: MotorControl<C>,
+        T: Transmission<2, 2>,
+        C: Clock,
+    {
+        if self.aborted {
+            self.star_phase = StarPhase::Idle;
+            self.state = CalibState::Idle;
+            return Err(CalibrationError::InvalidState);
+        }
+
+        match self.star_phase {
+            StarPhase::Idle => Ok(None),
+            StarPhase::CentroidPosAlpha => {
+                if let Some(hit) = self.step_ray_tick(m1, m2, tx, clock, self.star_j_start, 1.0, 0.0)? {
+                    self.star_p_pos_a = hit;
+                    let cur_j = tx.forward(&[m1.shaft_angle(), m2.shaft_angle()]);
+                    self.init_ray_probe(clock.now_us(), cur_j);
+                    self.star_phase = StarPhase::CentroidNegAlpha;
+                }
+                Ok(None)
+            }
+            StarPhase::CentroidNegAlpha => {
+                if let Some(hit) = self.step_ray_tick(m1, m2, tx, clock, self.star_j_start, -1.0, 0.0)? {
+                    let alpha_mid = 0.5 * (self.star_p_pos_a[0] + hit[0]);
+                    self.star_center = [alpha_mid, self.star_j_start[1]];
+                    let cur_j = tx.forward(&[m1.shaft_angle(), m2.shaft_angle()]);
+                    self.init_ray_probe(clock.now_us(), cur_j);
+                    self.star_phase = StarPhase::CentroidPosBeta;
+                }
+                Ok(None)
+            }
+            StarPhase::CentroidPosBeta => {
+                let mid_a = self.star_center;
+                if let Some(hit) = self.step_ray_tick(m1, m2, tx, clock, mid_a, 0.0, 1.0)? {
+                    self.star_p_pos_b = hit;
+                    let cur_j = tx.forward(&[m1.shaft_angle(), m2.shaft_angle()]);
+                    self.init_ray_probe(clock.now_us(), cur_j);
+                    self.star_phase = StarPhase::CentroidNegBeta;
+                }
+                Ok(None)
+            }
+            StarPhase::CentroidNegBeta => {
+                let mid_a = self.star_center;
+                if let Some(hit) = self.step_ray_tick(m1, m2, tx, clock, mid_a, 0.0, -1.0)? {
+                    let beta_mid = 0.5 * (self.star_p_pos_b[1] + hit[1]);
+                    self.star_center = [mid_a[0], beta_mid];
+                    self.star_m_zero = tx.inverse(&self.star_center);
+                    self.progress = 20;
+                    self.ray_start_us = clock.now_us();
+                    self.star_phase = StarPhase::RetractToCenter { next_ray: 0 };
+                }
+                Ok(None)
+            }
+            StarPhase::RetractToCenter { next_ray } => {
+                m1.move_motor(self.star_m_zero[0], clock);
+                m2.move_motor(self.star_m_zero[1], clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+                let err1 = libm::fabsf(m1.shaft_angle() - self.star_m_zero[0]);
+                let err2 = libm::fabsf(m2.shaft_angle() - self.star_m_zero[1]);
+                let elapsed = clock.now_us().wrapping_sub(self.ray_start_us);
+                if (err1 < 0.05 && err2 < 0.05) || elapsed >= 400_000 {
+                    if (next_ray as usize) < K {
+                        let cur_j = tx.forward(&[m1.shaft_angle(), m2.shaft_angle()]);
+                        self.init_ray_probe(clock.now_us(), cur_j);
+                        self.star_phase = StarPhase::ProbeRay { ray: next_ray };
+                    } else {
+                        let boundary = BoundaryLut2D::new(
+                            self.star_center,
+                            self.star_r_max,
+                            self.config.margin,
+                        );
+                        let (corner_phi, corner_stop) = boundary.sharpest_corner();
+                        let travel = [
+                            self.star_m_max[0] - self.star_m_min[0],
+                            self.star_m_max[1] - self.star_m_min[1],
+                        ];
+                        let homing_mode = if has_sensor_2d
+                            || (travel[0] < _2PI - 0.2 && travel[1] < _2PI - 0.2)
+                        {
+                            HomingMode::AbsoluteOnce
+                        } else {
+                            HomingMode::CornerAtBoot
+                        };
+                        self.progress = 100;
+                        self.current_ray = K as u8;
+                        self.state = CalibState::Done;
+                        self.star_phase = StarPhase::Idle;
+                        return Ok(Some(Calib2DResult {
+                            boundary,
+                            homing_mode,
+                            m_zero: self.star_m_zero,
+                            corner_phi,
+                            corner_stop,
+                            max_motor_travel: travel,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            StarPhase::ProbeRay { ray } => {
+                let k = ray as usize;
+                let phi = _2PI * (k as f32) / (K as f32);
+                let ux = crate::math::trig_lut::cos_lut(phi);
+                let uy = crate::math::trig_lut::sin_lut(phi);
+                let center = self.star_center;
+                if let Some(hit) = self.step_ray_tick(m1, m2, tx, clock, center, ux, uy)? {
+                    let dx = hit[0] - center[0];
+                    let dy = hit[1] - center[1];
+                    self.star_r_max[k] = libm::sqrtf(dx * dx + dy * dy);
+                    self.current_ray = (k + 1) as u8;
+                    self.progress = 20 + (((k + 1) * 75) / K) as u8;
+                    self.ray_start_us = clock.now_us();
+                    self.star_phase = StarPhase::RetractToCenter {
+                        next_ray: (k + 1) as u8,
+                    };
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Start Freedrive "Teach & Trace" perimeter recording around `center`.
     pub fn start_freedrive(&mut self, center: [f32; 2]) {
         self.freedrive_center = center;
@@ -414,7 +721,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         }
         let dx = joint_angles[0] - self.freedrive_center[0];
         let dy = joint_angles[1] - self.freedrive_center[1];
-        let r = libm::hypotf(dx, dy);
+        let r = libm::sqrtf(dx * dx + dy * dy);
         if r < 1e-4 {
             return;
         }
@@ -677,10 +984,77 @@ mod tests {
         calib.sample_freedrive([0.5, 0.0]); // k=0
         calib.sample_freedrive([0.7, 0.0]); // k=0 max
         calib.sample_freedrive([0.0, 0.4]); // k=2
+        assert_eq!(calib.freedrive_populated_count(), 2);
         let res = calib.finish_freedrive([0.0, 0.0], true, [1.0, 1.0]);
 
         assert_eq!(res.homing_mode, HomingMode::AbsoluteOnce);
         assert!((res.boundary.r_max[0] - 0.7).abs() < 1e-5);
         assert!((res.boundary.r_max[2] - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn nonblocking_step_star_scan_discovers_boundary_and_progress() {
+        let clock = StepClock::new();
+        let tx = CoupledDifferential::symmetric(1.0);
+        let mut m1 = SimGimbalMotor::new(0, 1.0, 0.8, 0.4, 0.5);
+        let mut m2 = SimGimbalMotor::new(1, 1.0, 0.8, 0.4, 0.5);
+        m1.other_angle = &m2.my_cell;
+        m2.other_angle = &m1.my_cell;
+
+        let mut cfg = Calib2DConfig::default();
+        cfg.sweep_velocity = 2.0;
+        cfg.stall_confirm_samples = 5;
+        cfg.margin = 0.02;
+
+        let mut calib = Autonomous2DCalibrator::<16>::new(cfg);
+        calib
+            .start_star_scan([m1.shaft_angle(), m2.shaft_angle()], &tx, clock.now_us())
+            .unwrap();
+        assert!(calib.is_star_scan_active());
+
+        let mut result = None;
+        for _ in 0..5000 {
+            if let Some(res) = calib
+                .step_star_scan(&mut m1, &mut m2, &tx, &clock, false)
+                .unwrap()
+            {
+                result = Some(res);
+                break;
+            }
+        }
+
+        let res = result.expect("non-blocking star scan should complete");
+        assert!(!calib.is_star_scan_active());
+        assert_eq!(calib.state, CalibState::Done);
+        assert_eq!(calib.current_ray, 16);
+        assert_eq!(calib.progress, 100);
+        assert!((res.boundary.center[0] - 0.2).abs() < 0.05);
+        assert!(res.boundary.center[1].abs() < 0.05);
+        assert!((res.boundary.r_max[0] - 0.6).abs() < 0.08);
+        assert!((res.boundary.r_max[8] - 0.6).abs() < 0.08);
+    }
+
+    #[test]
+    fn nonblocking_star_scan_abort_stops_cleanly() {
+        let clock = StepClock::new();
+        let tx = CoupledDifferential::symmetric(1.0);
+        let mut m1 = SimGimbalMotor::new(0, 1.0, 0.8, 0.4, 0.5);
+        let mut m2 = SimGimbalMotor::new(1, 1.0, 0.8, 0.4, 0.5);
+        m1.other_angle = &m2.my_cell;
+        m2.other_angle = &m1.my_cell;
+
+        let mut calib = Autonomous2DCalibrator::<16>::new(Calib2DConfig::default());
+        calib
+            .start_star_scan([0.0, 0.0], &tx, clock.now_us())
+            .unwrap();
+        assert!(calib.step_star_scan(&mut m1, &mut m2, &tx, &clock, false).unwrap().is_none());
+
+        calib.handle_command(CalibCommand::Abort).unwrap();
+        let err = calib
+            .step_star_scan(&mut m1, &mut m2, &tx, &clock, false)
+            .unwrap_err();
+        assert_eq!(err, CalibrationError::InvalidState);
+        assert!(!calib.is_star_scan_active());
+        assert_eq!(calib.state, CalibState::Idle);
     }
 }

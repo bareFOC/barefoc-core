@@ -73,7 +73,7 @@
 
 pub mod cordic;
 pub mod fasthash;
-#[cfg(feature = "fast-trig-lut")]
+#[cfg(any(feature = "fast-trig-lut", feature = "kinematics-2dof"))]
 pub mod trig_lut;
 
 /// `2 * sqrt(3)` — magnitude coefficient used by the Space-Vector PWM

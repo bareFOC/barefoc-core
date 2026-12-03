@@ -51,9 +51,11 @@ impl<const K: usize> BoundaryLut2D<K> {
     /// Wrap an angle in radians into `[0, 2π)`.
     #[inline]
     fn wrap_2pi(mut phi: f32) -> f32 {
-        phi = libm::fmodf(phi, _2PI);
-        if phi < 0.0 {
+        while phi < 0.0 {
             phi += _2PI;
+        }
+        while phi >= _2PI {
+            phi -= _2PI;
         }
         phi
     }
@@ -134,9 +136,11 @@ impl<const K: usize> BoundaryLut2D<K> {
             k += 1;
         }
         let phi = _2PI * (best_k as f32) / (K as f32);
+        let c = crate::math::trig_lut::cos_lut(phi);
+        let s = crate::math::trig_lut::sin_lut(phi);
         let stop = [
-            self.center[0] + best_r * libm::cosf(phi),
-            self.center[1] + best_r * libm::sinf(phi),
+            self.center[0] + best_r * c,
+            self.center[1] + best_r * s,
         ];
         (phi, stop)
     }
