@@ -59,6 +59,14 @@ pub use sensors::discovery::{
     scan_i2c_bus, scan_i2c_standard, DiscoveredSensor, MAX_DISCOVERED_SENSORS,
     STANDARD_I2C_FREQUENCIES_HZ,
 };
+pub use sensors::proxy::{
+    execute_sensor_proxy, SensorProxyBackend, SensorProxyBus, SensorProxyCmd, SensorProxyRequest,
+    SensorProxyStatus, SENSOR_PROXY_BUS_I2C, SENSOR_PROXY_BUS_SPI, SENSOR_PROXY_BUS_UART,
+    SENSOR_PROXY_CMD_NONE, SENSOR_PROXY_CMD_READ, SENSOR_PROXY_CMD_TRANSFER,
+    SENSOR_PROXY_CMD_WRITE, SENSOR_PROXY_MAX_LEN, SENSOR_PROXY_STATUS_BUSY,
+    SENSOR_PROXY_STATUS_BUS_ERR, SENSOR_PROXY_STATUS_MOTORS_ARMED, SENSOR_PROXY_STATUS_OK,
+    SENSOR_PROXY_STATUS_UNSUPPORTED_BUS,
+};
 
 pub mod drivers;
 
