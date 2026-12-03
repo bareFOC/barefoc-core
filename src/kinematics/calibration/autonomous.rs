@@ -70,12 +70,24 @@ pub struct CalibrationResult<const N: usize> {
     pub joint_max: f32,
 }
 
+/// Phase of a non-blocking 1-DOF limit discovery sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitPhase {
+    Idle,
+    SeekMin,
+    SeekMax,
+}
+
 /// Autonomous 1-call calibrator.
 pub struct AutonomousCalibrator {
     pub config: CalibrationConfig,
     pub state: CalibState,
     pub progress: u8,
     pub aborted: bool,
+    limit_phase: LimitPhase,
+    limit_start_us: u32,
+    limit_stall_cnt: usize,
+    limit_mot_min: f32,
 }
 
 impl AutonomousCalibrator {
@@ -86,6 +98,10 @@ impl AutonomousCalibrator {
             state: CalibState::Idle,
             progress: 0,
             aborted: false,
+            limit_phase: LimitPhase::Idle,
+            limit_start_us: 0,
+            limit_stall_cnt: 0,
+            limit_mot_min: 0.0,
         }
     }
 
@@ -114,6 +130,7 @@ impl AutonomousCalibrator {
     /// Abort active calibration routine.
     pub fn abort(&mut self) {
         self.aborted = true;
+        self.limit_phase = LimitPhase::Idle;
         self.state = CalibState::Idle;
         self.progress = 0;
     }
@@ -121,8 +138,87 @@ impl AutonomousCalibrator {
     /// Reset calibrator state to Idle.
     pub fn reset(&mut self) {
         self.aborted = false;
+        self.limit_phase = LimitPhase::Idle;
         self.state = CalibState::Idle;
         self.progress = 0;
+    }
+
+    /// Returns true if a non-blocking 1-DOF limit discovery is active.
+    #[inline]
+    pub fn is_discovering_limits(&self) -> bool {
+        self.limit_phase != LimitPhase::Idle
+    }
+
+    /// Start a non-blocking 1-DOF limit discovery sweep.
+    pub fn start_discover_limits(&mut self, now_us: u32) {
+        self.aborted = false;
+        self.state = CalibState::Running;
+        self.progress = 10;
+        self.limit_phase = LimitPhase::SeekMin;
+        self.limit_start_us = now_us;
+        self.limit_stall_cnt = 0;
+        self.limit_mot_min = 0.0;
+    }
+
+    /// Advance non-blocking 1-DOF limit discovery by one control tick.
+    pub fn step_discover_limits<M, C>(
+        &mut self,
+        motor: &mut M,
+        clock: &C,
+    ) -> Result<Option<(f32, f32)>, CalibrationError>
+    where
+        M: MotorControl<C>,
+        C: Clock,
+    {
+        if self.aborted {
+            self.limit_phase = LimitPhase::Idle;
+            self.state = CalibState::Idle;
+            return Err(CalibrationError::InvalidState);
+        }
+        let target_vel = match self.limit_phase {
+            LimitPhase::Idle => return Ok(None),
+            LimitPhase::SeekMin => -self.config.sweep_velocity,
+            LimitPhase::SeekMax => self.config.sweep_velocity,
+        };
+        motor.move_motor(target_vel, clock);
+        motor.loop_foc(clock);
+
+        if motor.shaft_velocity().abs() < self.config.stall_vel_threshold {
+            self.limit_stall_cnt += 1;
+            if self.limit_stall_cnt >= self.config.stall_confirm_samples {
+                let ang = motor.shaft_angle();
+                match self.limit_phase {
+                    LimitPhase::SeekMin => {
+                        self.limit_mot_min = ang;
+                        self.limit_phase = LimitPhase::SeekMax;
+                        self.limit_start_us = clock.now_us();
+                        self.limit_stall_cnt = 0;
+                        self.progress = 50;
+                    }
+                    LimitPhase::SeekMax => {
+                        self.limit_phase = LimitPhase::Idle;
+                        if ang <= self.limit_mot_min {
+                            self.state = CalibState::Error;
+                            return Err(CalibrationError::InvalidLimits);
+                        }
+                        self.progress = 100;
+                        self.state = CalibState::Done;
+                        return Ok(Some((self.limit_mot_min, ang)));
+                    }
+                    LimitPhase::Idle => {}
+                }
+                return Ok(None);
+            }
+        } else {
+            self.limit_stall_cnt = 0;
+        }
+
+        if clock.now_us().wrapping_sub(self.limit_start_us) > self.config.timeout_us {
+            self.limit_phase = LimitPhase::Idle;
+            self.state = CalibState::Error;
+            return Err(CalibrationError::StallTimeout);
+        }
+        Ok(None)
     }
 
     /// Returns true if abort was requested.

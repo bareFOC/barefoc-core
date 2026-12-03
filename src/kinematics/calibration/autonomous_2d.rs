@@ -89,6 +89,187 @@ pub struct Calib2DResult<const K: usize> {
     pub corner_stop: [f32; 2],
     /// Measured total motor travel `[m1_span, m2_span]` (rad).
     pub max_motor_travel: [f32; 2],
+    /// Empirically measured $2 \times 2$ forward coupling matrix $\mathbf{T}$ (when available).
+    pub diff_matrix: Option<[[f32; 2]; 2]>,
+}
+
+/// Continuous `±π` angle unwrapper for 2-DOF joint angle pairs `[alpha, beta]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Unwrap2D {
+    initialized: bool,
+    prev: [f32; 2],
+}
+
+impl Unwrap2D {
+    /// Create an uninitialized 2-DOF angle unwrapper.
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            prev: [0.0, 0.0],
+        }
+    }
+
+    /// Reset unwrapping state so the next valid reading establishes the reference branch.
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.prev = [0.0, 0.0];
+    }
+
+    /// Unwrap a raw `[alpha, beta]` reading (e.g. from `atan2f`) continuously across `±π`.
+    ///
+    /// On the first call, returns `raw` verbatim and initializes `prev`. Subsequent calls
+    /// return `prev[i] + wrap_pi(raw[i] - prev[i])`.
+    #[inline]
+    pub fn update(&mut self, raw: [f32; 2]) -> [f32; 2] {
+        if !self.initialized {
+            self.initialized = true;
+            self.prev = raw;
+            return raw;
+        }
+        let next = [
+            self.prev[0] + wrap_pi(raw[0] - self.prev[0]),
+            self.prev[1] + wrap_pi(raw[1] - self.prev[1]),
+        ];
+        self.prev = next;
+        next
+    }
+
+    /// Current unwrapped angles (or `[0.0, 0.0]` before first valid reading).
+    #[inline]
+    pub const fn current(&self) -> [f32; 2] {
+        self.prev
+    }
+
+    /// Returns `true` once at least one valid reading has been processed.
+    #[inline]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+}
+
+/// Compute the 2D polygon centroid of a closed perimeter `pts` via the shoelace formula,
+/// falling back to the bounding-box midpoint if the polygon area is degenerate.
+#[inline(never)]
+pub fn polygon_centroid(pts: &[[f32; 2]]) -> [f32; 2] {
+    if pts.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut min_x = pts[0][0];
+    let mut max_x = pts[0][0];
+    let mut min_y = pts[0][1];
+    let mut max_y = pts[0][1];
+    let mut area2 = 0.0f32;
+    let mut cx6 = 0.0f32;
+    let mut cy6 = 0.0f32;
+    let n = pts.len();
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        if p0[0] < min_x {
+            min_x = p0[0];
+        }
+        if p0[0] > max_x {
+            max_x = p0[0];
+        }
+        if p0[1] < min_y {
+            min_y = p0[1];
+        }
+        if p0[1] > max_y {
+            max_y = p0[1];
+        }
+        let cross = p0[0] * p1[1] - p1[0] * p0[1];
+        area2 += cross;
+        cx6 += (p0[0] + p1[0]) * cross;
+        cy6 += (p0[1] + p1[1]) * cross;
+    }
+    if libm::fabsf(area2) > 1e-6 {
+        let inv = 1.0 / (3.0 * area2);
+        [cx6 * inv, cy6 * inv]
+    } else {
+        [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)]
+    }
+}
+
+/// Conservatively bin perimeter points `pts` around `center` into `K` polar sectors.
+///
+/// Each visited sector stores the **minimum** valid radius (`r > 1e-4`) so jagged inward
+/// teeth are never overwritten by deeper pockets. Returns `(r_max, visited)`.
+#[inline(never)]
+pub fn bin_perimeter_points_conservative<const K: usize>(
+    center: [f32; 2],
+    pts: &[[f32; 2]],
+) -> ([f32; K], [bool; K]) {
+    let mut r_max = [0.0f32; K];
+    let mut visited = [false; K];
+    if K == 0 {
+        return (r_max, visited);
+    }
+    let step = _2PI / (K as f32);
+    for p in pts {
+        let dx = p[0] - center[0];
+        let dy = p[1] - center[1];
+        let r = libm::sqrtf(dx * dx + dy * dy);
+        if r <= 1e-4 {
+            continue;
+        }
+        let mut phi = libm::atan2f(dy, dx);
+        if phi < 0.0 {
+            phi += _2PI;
+        }
+        let bin = ((phi / step) as usize) % K;
+        if !visited[bin] || r < r_max[bin] {
+            r_max[bin] = r;
+            visited[bin] = true;
+        }
+    }
+    (r_max, visited)
+}
+
+/// Fill any unvisited sectors conservatively using the minimum of the nearest populated
+/// clockwise and counter-clockwise neighbors.
+#[inline(never)]
+pub fn fill_unvisited_conservative<const K: usize>(r_max: &mut [f32; K], visited: &[bool; K]) {
+    if K == 0 {
+        return;
+    }
+    for k in 0..K {
+        if visited[k] {
+            continue;
+        }
+        let mut left_r = None;
+        let mut right_r = None;
+        for d in 1..K {
+            let li = (k + K - d) % K;
+            if left_r.is_none() && visited[li] {
+                left_r = Some(r_max[li]);
+            }
+            let ri = (k + d) % K;
+            if right_r.is_none() && visited[ri] {
+                right_r = Some(r_max[ri]);
+            }
+            if left_r.is_some() && right_r.is_some() {
+                break;
+            }
+        }
+        r_max[k] = match (left_r, right_r) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0.0,
+        };
+    }
+}
+
+#[inline(never)]
+fn invert_2x2(m: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    if libm::fabsf(det) < 1e-7 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    Some([
+        [m[1][1] * inv, -m[0][1] * inv],
+        [-m[1][0] * inv, m[0][0] * inv],
+    ])
 }
 
 /// Wrap angle difference into `[-\pi, \pi]`.
@@ -114,6 +295,23 @@ pub fn recover_absolute_once<T: Transmission<2, 2>>(
         m_zero[1] + wrap_pi(raw_mot[1] - m_zero[1]),
     ];
     tx.forward(&unwrapped)
+}
+
+/// Number of uniform azimuth samples captured during Phase A perimeter sweep.
+pub const PERIM_SAMPLES: usize = 32;
+
+/// Active phase of the 2-phase perimeter-sweep + empirical-Jacobian state machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PerimeterPhase {
+    Idle,
+    Preload { start_us: u32 },
+    Sweep { start_us: u32, sample_idx: usize },
+    MoveToCenter { start_us: u32 },
+    Nudge1 { start_us: u32, j0: [f32; 2], m0: [f32; 2] },
+    ReturnFromNudge1 { start_us: u32 },
+    Nudge2 { start_us: u32, j0: [f32; 2], m0: [f32; 2] },
+    UnbindPullIn { sector: u8, start_us: u32 },
+    UnbindProbe { sector: u8 },
 }
 
 /// Active phase of the non-blocking 2-DOF star-scan state machine.
@@ -152,6 +350,12 @@ pub struct Autonomous2DCalibrator<const K: usize> {
     ray_r: f32,
     ray_stall_cnt: usize,
     ray_prev_j: [f32; 2],
+    perim_phase: PerimeterPhase,
+    perim_pts: [[f32; 2]; PERIM_SAMPLES],
+    perim_visited: [bool; K],
+    perim_inv_coarse: Option<[[f32; 2]; 2]>,
+    perim_col0: [f32; 2],
+    perim_diff_matrix: [[f32; 2]; 2],
 }
 
 impl<const K: usize> Autonomous2DCalibrator<K> {
@@ -180,6 +384,12 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             ray_r: 0.0,
             ray_stall_cnt: 0,
             ray_prev_j: [0.0, 0.0],
+            perim_phase: PerimeterPhase::Idle,
+            perim_pts: [[0.0, 0.0]; PERIM_SAMPLES],
+            perim_visited: [false; K],
+            perim_inv_coarse: None,
+            perim_col0: [0.0, 0.0],
+            perim_diff_matrix: [[0.5, 0.5], [0.5, -0.5]],
         }
     }
 
@@ -197,6 +407,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 self.aborted = true;
                 self.freedrive_active = false;
                 self.star_phase = StarPhase::Idle;
+                self.perim_phase = PerimeterPhase::Idle;
                 self.state = CalibState::Idle;
                 self.progress = 0;
                 Ok(self.state)
@@ -205,6 +416,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 self.aborted = false;
                 self.freedrive_active = false;
                 self.star_phase = StarPhase::Idle;
+                self.perim_phase = PerimeterPhase::Idle;
                 self.state = CalibState::Idle;
                 self.progress = 0;
                 self.current_ray = 0;
@@ -437,6 +649,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             corner_phi,
             corner_stop,
             max_motor_travel: travel,
+            diff_matrix: None,
         })
     }
 
@@ -678,6 +891,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                             corner_phi,
                             corner_stop,
                             max_motor_travel: travel,
+                            diff_matrix: None,
                         }));
                     }
                 }
@@ -699,6 +913,405 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                     self.star_phase = StarPhase::RetractToCenter {
                         next_ray: (k + 1) as u8,
                     };
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns `true` if the 2-phase perimeter-sweep + empirical-Jacobian calibration is active.
+    #[inline]
+    pub fn is_perimeter_sweep_active(&self) -> bool {
+        self.perim_phase != PerimeterPhase::Idle
+    }
+
+    /// Initialize the 2-phase 2-DOF calibration:
+    /// - **Phase A**: $0^\circ \to 360^\circ$ rotating drive sweep to trace the true physical
+    ///   boundary regardless of boot pose or `diff_matrix`, compute geometric centroid, and
+    ///   conservatively min-bin into `BoundaryLut2D<K>`.
+    /// - **Phase B**: Move toward `center`, run two orthogonal motor nudges to measure the
+    ///   empirical $2 \times 2$ `diff_matrix`, and run a radial unbind pass for any skipped or
+    ///   bound sectors.
+    pub fn start_perimeter_sweep(
+        &mut self,
+        init_m: [f32; 2],
+        now_us: u32,
+    ) -> Result<(), CalibrationError> {
+        if K < 4 {
+            return Err(CalibrationError::InvalidLimits);
+        }
+        self.aborted = false;
+        self.freedrive_active = false;
+        self.star_phase = StarPhase::Idle;
+        self.state = CalibState::Running;
+        self.progress = 0;
+        self.current_ray = 0;
+        self.star_m_min = init_m;
+        self.star_m_max = init_m;
+        self.star_r_max = [0.0; K];
+        self.perim_pts = [[0.0, 0.0]; PERIM_SAMPLES];
+        self.perim_visited = [false; K];
+        self.perim_inv_coarse = None;
+        self.perim_col0 = [0.0, 0.0];
+        self.perim_diff_matrix = [[0.5, 0.5], [0.5, -0.5]];
+        self.perim_phase = PerimeterPhase::Preload { start_us: now_us };
+        Ok(())
+    }
+
+    /// Drive motors toward `self.star_center` using `inv_m` (clamped to `probe_limit`).
+    #[inline(never)]
+    fn drive_toward_center<M1, M2, C>(
+        &self,
+        m1: &mut M1,
+        m2: &mut M2,
+        cur_j: [f32; 2],
+        inv_m: Option<[[f32; 2]; 2]>,
+        clock: &C,
+    ) -> f32
+    where
+        M1: MotorControl<C>,
+        M2: MotorControl<C>,
+        C: Clock,
+    {
+        let err = [self.star_center[0] - cur_j[0], self.star_center[1] - cur_j[1]];
+        let dist = libm::sqrtf(err[0] * err[0] + err[1] * err[1]);
+        let lim = self.config.probe_limit;
+        let (u1, u2) = if let Some(inv) = inv_m {
+            let ux = inv[0][0] * err[0] + inv[0][1] * err[1];
+            let uy = inv[1][0] * err[0] + inv[1][1] * err[1];
+            let max_u = libm::fabsf(ux).max(libm::fabsf(uy));
+            if max_u > 1e-6 {
+                let scale = (lim * (dist * 3.0).min(1.0)) / max_u;
+                (ux * scale, uy * scale)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        m1.move_motor(u1.clamp(-lim, lim), clock);
+        m2.move_motor(u2.clamp(-lim, lim), clock);
+        m1.loop_foc(clock);
+        m2.loop_foc(clock);
+        dist
+    }
+
+    fn next_unvisited_sector(&self, after: Option<usize>) -> Option<usize> {
+        let start = after.map(|s| s + 1).unwrap_or(0);
+        (start..K).find(|&k| !self.perim_visited[k])
+    }
+
+    #[inline(never)]
+    fn finalize_perimeter_sweep<M1, M2, C>(
+        &mut self,
+        m1: &mut M1,
+        m2: &mut M2,
+        clock: &C,
+        has_sensor_2d: bool,
+    ) -> Calib2DResult<K>
+    where
+        M1: MotorControl<C>,
+        M2: MotorControl<C>,
+        C: Clock,
+    {
+        m1.move_motor(0.0, clock);
+        m2.move_motor(0.0, clock);
+        m1.loop_foc(clock);
+        m2.loop_foc(clock);
+
+        fill_unvisited_conservative(&mut self.star_r_max, &self.perim_visited);
+        let boundary = BoundaryLut2D::new(self.star_center, self.star_r_max, self.config.margin);
+        let (corner_phi, corner_stop) = boundary.sharpest_corner();
+        let travel = [
+            self.star_m_max[0] - self.star_m_min[0],
+            self.star_m_max[1] - self.star_m_min[1],
+        ];
+        let m_zero = [m1.shaft_angle(), m2.shaft_angle()];
+        let homing_mode = if has_sensor_2d || (travel[0] < _2PI - 0.2 && travel[1] < _2PI - 0.2) {
+            HomingMode::AbsoluteOnce
+        } else {
+            HomingMode::CornerAtBoot
+        };
+
+        self.progress = 100;
+        self.current_ray = K as u8;
+        self.state = CalibState::Done;
+        self.perim_phase = PerimeterPhase::Idle;
+
+        Calib2DResult {
+            boundary,
+            homing_mode,
+            m_zero,
+            corner_phi,
+            corner_stop,
+            max_motor_travel: travel,
+            diff_matrix: Some(self.perim_diff_matrix),
+        }
+    }
+
+    /// Advance the 2-phase perimeter-sweep + empirical-Jacobian calibration by one tick.
+    ///
+    /// `m1` and `m2` must accept direct voltage/drive commands (`probe_limit` scale).
+    /// `cur_j` is the current unwrapped 2-DOF joint pose `[alpha, beta]` (rad).
+    #[inline(never)]
+    pub fn step_perimeter_sweep<M1, M2, C>(
+        &mut self,
+        m1: &mut M1,
+        m2: &mut M2,
+        cur_j: [f32; 2],
+        clock: &C,
+        has_sensor_2d: bool,
+    ) -> Result<Option<Calib2DResult<K>>, CalibrationError>
+    where
+        M1: MotorControl<C>,
+        M2: MotorControl<C>,
+        C: Clock,
+    {
+        if self.aborted {
+            self.perim_phase = PerimeterPhase::Idle;
+            self.state = CalibState::Idle;
+            return Err(CalibrationError::InvalidState);
+        }
+
+        let ma = [m1.shaft_angle(), m2.shaft_angle()];
+        for i in 0..2 {
+            if ma[i] < self.star_m_min[i] {
+                self.star_m_min[i] = ma[i];
+            }
+            if ma[i] > self.star_m_max[i] {
+                self.star_m_max[i] = ma[i];
+            }
+        }
+
+        let now = clock.now_us();
+        let lim = self.config.probe_limit;
+
+        match self.perim_phase {
+            PerimeterPhase::Idle => Ok(None),
+            PerimeterPhase::Preload { start_us } => {
+                m1.move_motor(lim, clock);
+                m2.move_motor(0.0, clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+                if now.wrapping_sub(start_us) >= 250_000 {
+                    self.perim_phase = PerimeterPhase::Sweep {
+                        start_us: now,
+                        sample_idx: 0,
+                    };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::Sweep {
+                start_us,
+                mut sample_idx,
+            } => {
+                let sweep_dur_us = (_2PI / self.config.sweep_velocity.max(0.2) * 1_000_000.0)
+                    .clamp(1_500_000.0, 8_000_000.0);
+                let elapsed = now.wrapping_sub(start_us) as f32;
+                let frac = (elapsed / sweep_dur_us).min(1.0);
+                let theta = _2PI * frac;
+                let u1 = lim * crate::math::trig_lut::cos_lut(theta);
+                let u2 = lim * crate::math::trig_lut::sin_lut(theta);
+                m1.move_motor(u1, clock);
+                m2.move_motor(u2, clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+
+                while sample_idx < PERIM_SAMPLES
+                    && frac >= (sample_idx as f32) / (PERIM_SAMPLES as f32)
+                {
+                    self.perim_pts[sample_idx] = cur_j;
+                    sample_idx += 1;
+                }
+
+                self.current_ray = ((sample_idx * K) / PERIM_SAMPLES).min(K) as u8;
+                self.progress = 5 + ((sample_idx * 65) / PERIM_SAMPLES) as u8;
+
+                if sample_idx >= PERIM_SAMPLES {
+                    let center = polygon_centroid(&self.perim_pts);
+                    self.star_center = center;
+                    let (r_max, visited) =
+                        bin_perimeter_points_conservative::<K>(center, &self.perim_pts);
+                    self.star_r_max = r_max;
+                    self.perim_visited = visited;
+
+                    let p0 = self.perim_pts[0];
+                    let p_q1 = self.perim_pts[PERIM_SAMPLES / 4];
+                    let p_q2 = self.perim_pts[PERIM_SAMPLES / 2];
+                    let p_q3 = self.perim_pts[(3 * PERIM_SAMPLES) / 4];
+                    let coarse = [
+                        [p0[0] - p_q2[0], p_q1[0] - p_q3[0]],
+                        [p0[1] - p_q2[1], p_q1[1] - p_q3[1]],
+                    ];
+                    self.perim_inv_coarse = invert_2x2(coarse);
+                    self.progress = 72;
+                    self.perim_phase = PerimeterPhase::MoveToCenter { start_us: now };
+                } else {
+                    self.perim_phase = PerimeterPhase::Sweep {
+                        start_us,
+                        sample_idx,
+                    };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::MoveToCenter { start_us } => {
+                let dist = self.drive_toward_center(m1, m2, cur_j, self.perim_inv_coarse, clock);
+                if dist < 0.08 || now.wrapping_sub(start_us) >= 600_000 {
+                    self.progress = 75;
+                    self.perim_phase = PerimeterPhase::Nudge1 {
+                        start_us: now,
+                        j0: cur_j,
+                        m0: ma,
+                    };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::Nudge1 { start_us, j0, m0 } => {
+                let u_nudge = 0.6 * lim;
+                m1.move_motor(u_nudge, clock);
+                m2.move_motor(0.0, clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+                if now.wrapping_sub(start_us) >= 200_000 {
+                    let dj = [cur_j[0] - j0[0], cur_j[1] - j0[1]];
+                    let dm = ma[0] - m0[0];
+                    self.perim_col0 = if libm::fabsf(dm) > 0.05 {
+                        [dj[0] / dm, dj[1] / dm]
+                    } else {
+                        [dj[0] / u_nudge, dj[1] / u_nudge]
+                    };
+                    self.progress = 80;
+                    self.perim_phase = PerimeterPhase::ReturnFromNudge1 { start_us: now };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::ReturnFromNudge1 { start_us } => {
+                self.drive_toward_center(m1, m2, cur_j, self.perim_inv_coarse, clock);
+                if now.wrapping_sub(start_us) >= 150_000 {
+                    self.perim_phase = PerimeterPhase::Nudge2 {
+                        start_us: now,
+                        j0: cur_j,
+                        m0: ma,
+                    };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::Nudge2 { start_us, j0, m0 } => {
+                let u_nudge = 0.6 * lim;
+                m1.move_motor(0.0, clock);
+                m2.move_motor(u_nudge, clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+                if now.wrapping_sub(start_us) >= 200_000 {
+                    let dj = [cur_j[0] - j0[0], cur_j[1] - j0[1]];
+                    let dm = ma[1] - m0[1];
+                    let col1 = if libm::fabsf(dm) > 0.05 {
+                        [dj[0] / dm, dj[1] / dm]
+                    } else {
+                        [dj[0] / u_nudge, dj[1] / u_nudge]
+                    };
+                    let cand = [[self.perim_col0[0], col1[0]], [self.perim_col0[1], col1[1]]];
+                    self.perim_diff_matrix = if invert_2x2(cand).is_some() {
+                        cand
+                    } else {
+                        [[0.5, 0.5], [0.5, -0.5]]
+                    };
+                    self.progress = 85;
+                    if let Some(sec) = self.next_unvisited_sector(None) {
+                        self.perim_phase = PerimeterPhase::UnbindPullIn {
+                            sector: sec as u8,
+                            start_us: now,
+                        };
+                    } else {
+                        return Ok(Some(self.finalize_perimeter_sweep(
+                            m1,
+                            m2,
+                            clock,
+                            has_sensor_2d,
+                        )));
+                    }
+                }
+                Ok(None)
+            }
+            PerimeterPhase::UnbindPullIn { sector, start_us } => {
+                let inv_diff = invert_2x2(self.perim_diff_matrix);
+                let dist = self.drive_toward_center(m1, m2, cur_j, inv_diff, clock);
+                if dist < 0.08 || now.wrapping_sub(start_us) >= 350_000 {
+                    self.ray_start_us = now;
+                    self.ray_last_us = now;
+                    self.ray_stall_cnt = 0;
+                    self.ray_prev_j = cur_j;
+                    self.perim_phase = PerimeterPhase::UnbindProbe { sector };
+                }
+                Ok(None)
+            }
+            PerimeterPhase::UnbindProbe { sector } => {
+                let k = sector as usize;
+                let phi = _2PI * (k as f32) / (K as f32);
+                let ux = crate::math::trig_lut::cos_lut(phi);
+                let uy = crate::math::trig_lut::sin_lut(phi);
+
+                let (u1, u2) = if let Some(inv) = invert_2x2(self.perim_diff_matrix) {
+                    let rx = inv[0][0] * ux + inv[0][1] * uy;
+                    let ry = inv[1][0] * ux + inv[1][1] * uy;
+                    let max_r = libm::fabsf(rx).max(libm::fabsf(ry));
+                    if max_r > 1e-6 {
+                        (lim * rx / max_r, lim * ry / max_r)
+                    } else {
+                        (lim * ux, lim * uy)
+                    }
+                } else {
+                    (lim * ux, lim * uy)
+                };
+
+                m1.move_motor(u1, clock);
+                m2.move_motor(u2, clock);
+                m1.loop_foc(clock);
+                m2.loop_foc(clock);
+
+                let dt = (now.wrapping_sub(self.ray_last_us) as f32 * 1e-6).max(1e-4);
+                self.ray_last_us = now;
+                let step_dx = cur_j[0] - self.ray_prev_j[0];
+                let step_dy = cur_j[1] - self.ray_prev_j[1];
+                let step_dist = libm::sqrtf(step_dx * step_dx + step_dy * step_dy);
+                let vel = step_dist / dt;
+                self.ray_prev_j = cur_j;
+
+                if vel < self.config.stall_vel_threshold {
+                    self.ray_stall_cnt += 1;
+                } else {
+                    self.ray_stall_cnt = 0;
+                }
+
+                let r_dx = cur_j[0] - self.star_center[0];
+                let r_dy = cur_j[1] - self.star_center[1];
+                let r_cur = libm::sqrtf(r_dx * r_dx + r_dy * r_dy);
+                let timed_out = now.wrapping_sub(self.ray_start_us) >= 1_000_000;
+                let stalled = self.ray_stall_cnt >= self.config.stall_confirm_samples;
+                let hit_max_r = r_cur >= self.config.max_radius;
+
+                if stalled || hit_max_r || timed_out {
+                    if r_cur > 1e-4 {
+                        self.star_r_max[k] = if self.perim_visited[k] {
+                            self.star_r_max[k].min(r_cur)
+                        } else {
+                            r_cur
+                        };
+                        self.perim_visited[k] = true;
+                    }
+                    if let Some(next_k) = self.next_unvisited_sector(Some(k)) {
+                        self.perim_phase = PerimeterPhase::UnbindPullIn {
+                            sector: next_k as u8,
+                            start_us: now,
+                        };
+                    } else {
+                        return Ok(Some(self.finalize_perimeter_sweep(
+                            m1,
+                            m2,
+                            clock,
+                            has_sensor_2d,
+                        )));
+                    }
                 }
                 Ok(None)
             }
@@ -766,6 +1379,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             corner_phi,
             corner_stop,
             max_motor_travel,
+            diff_matrix: None,
         }
     }
 
@@ -1056,5 +1670,171 @@ mod tests {
         assert_eq!(err, CalibrationError::InvalidState);
         assert!(!calib.is_star_scan_active());
         assert_eq!(calib.state, CalibState::Idle);
+    }
+
+    #[test]
+    fn unwrap_2d_crosses_plus_minus_pi_without_jump() {
+        let mut uw = Unwrap2D::new();
+        assert!(!uw.is_initialized());
+
+        let a0 = uw.update([1.5, -3.0]);
+        assert!(uw.is_initialized());
+        assert!((a0[0] - 1.5).abs() < 1e-6);
+        assert!((a0[1] - (-3.0)).abs() < 1e-6);
+
+        // Cross -pi -> +pi on beta (-3.0 -> +3.08, i.e. -0.203 rad step)
+        let a1 = uw.update([1.6, 3.08]);
+        assert!((a1[0] - 1.6).abs() < 1e-5);
+        assert!((a1[1] - (3.08 - _2PI)).abs() < 1e-5);
+        assert!(a1[1] < -3.1);
+
+        // Continue deeper past -pi to -3.6 rad (raw = +2.683)
+        let a2 = uw.update([1.7, 2.6831853]);
+        assert!((a2[1] - (2.6831853 - _2PI)).abs() < 1e-5);
+
+        // Cross back +pi -> -pi
+        let a3 = uw.update([1.6, -3.05]);
+        assert!((a3[1] - (-3.05)).abs() < 1e-5);
+
+        uw.reset();
+        assert!(!uw.is_initialized());
+    }
+
+    #[test]
+    fn conservative_min_binning_preserves_jagged_inward_teeth() {
+        let center = [0.0, 0.0];
+        // Sector 0 has both a deep pocket (0.9) and an inward tooth (0.35)
+        let pts = [
+            [0.9, 0.05],
+            [0.35, 0.02],
+            [0.0, 0.6],
+            [-0.5, 0.0],
+        ];
+        let (mut r_max, visited) = bin_perimeter_points_conservative::<8>(center, &pts);
+        assert!(visited[0]);
+        assert!((r_max[0] - 0.35).abs() < 0.02, "expected min radius 0.35, got {}", r_max[0]);
+        assert!(visited[2]);
+        assert!((r_max[2] - 0.6).abs() < 1e-5);
+        assert!(visited[4]);
+        assert!((r_max[4] - 0.5).abs() < 1e-5);
+        assert!(!visited[1]);
+
+        fill_unvisited_conservative(&mut r_max, &visited);
+        // Sector 1 lies between sector 0 (0.35) and sector 2 (0.6) -> min = 0.35
+        assert!((r_max[1] - 0.35).abs() < 0.02);
+        // All sectors must be strictly positive
+        for &r in &r_max {
+            assert!(r > 0.0);
+        }
+    }
+
+    #[test]
+    fn polygon_centroid_computes_true_offset_center() {
+        // Counter-clockwise rectangle [1.0..2.0] x [-3.0..-1.0] -> centroid [1.5, -2.0]
+        let rect = [
+            [1.0, -3.0],
+            [2.0, -3.0],
+            [2.0, -1.0],
+            [1.0, -1.0],
+        ];
+        let c = polygon_centroid(&rect);
+        assert!((c[0] - 1.5).abs() < 1e-5);
+        assert!((c[1] - (-2.0)).abs() < 1e-5);
+    }
+
+    struct SimVoltageMotor {
+        idx: usize,
+        voltage_cell: *const Cell<f32>,
+        my_voltage: Cell<f32>,
+    }
+
+    impl SimVoltageMotor {
+        fn new(idx: usize) -> Self {
+            Self {
+                idx,
+                voltage_cell: core::ptr::null(),
+                my_voltage: Cell::new(0.0),
+            }
+        }
+    }
+
+    impl MotorControl<StepClock> for SimVoltageMotor {
+        fn shaft_angle(&self) -> f32 {
+            0.0 // Simulates DummySensor (no motor encoder)
+        }
+        fn shaft_velocity(&mut self) -> f32 {
+            0.0
+        }
+        fn velocity_limit(&self) -> f32 {
+            50.0
+        }
+        fn move_motor(&mut self, target: f32, _clock: &StepClock) {
+            self.my_voltage.set(target);
+        }
+        fn loop_foc(&mut self, _clock: &StepClock) {}
+    }
+
+    #[test]
+    fn perimeter_sweep_discovers_rotated_coupling_and_unbinds_skipped_sector() {
+        let clock = StepClock::new();
+        let mut m1 = SimVoltageMotor::new(0);
+        let mut m2 = SimVoltageMotor::new(1);
+        m1.voltage_cell = &m2.my_voltage;
+        m2.voltage_cell = &m1.my_voltage;
+
+        // True plant: center = [1.8, -2.2], rotated/coupled response to [u1, u2]
+        // j - center = R_true * [u1, u2], clamped to an asymmetric box
+        let center_true = [1.8f32, -2.2f32];
+        let r_true = [[0.30f32, -0.20f32], [0.25f32, 0.35f32]];
+        let mut cur_j = [center_true[0] + 0.3, center_true[1] - 0.3];
+
+        let mut cfg = Calib2DConfig::default();
+        cfg.sweep_velocity = 2.5;
+        cfg.probe_limit = 2.0;
+        cfg.stall_confirm_samples = 4;
+        cfg.margin = 0.02;
+
+        let mut calib = Autonomous2DCalibrator::<16>::new(cfg);
+        calib.start_perimeter_sweep([0.0, 0.0], clock.now_us()).unwrap();
+        assert!(calib.is_perimeter_sweep_active());
+
+        let mut result = None;
+        for _ in 0..2000 {
+            let u1 = m1.my_voltage.get();
+            let u2 = m2.my_voltage.get();
+            // Simulate first-order joint motion inside workspace bounds
+            let target_j = [
+                (center_true[0] + r_true[0][0] * u1 + r_true[0][1] * u2)
+                    .clamp(center_true[0] - 0.55, center_true[0] + 0.65),
+                (center_true[1] + r_true[1][0] * u1 + r_true[1][1] * u2)
+                    .clamp(center_true[1] - 0.50, center_true[1] + 0.60),
+            ];
+            cur_j[0] += 0.4 * (target_j[0] - cur_j[0]);
+            cur_j[1] += 0.4 * (target_j[1] - cur_j[1]);
+
+            if let Some(res) = calib
+                .step_perimeter_sweep(&mut m1, &mut m2, cur_j, &clock, true)
+                .unwrap()
+            {
+                result = Some(res);
+                break;
+            }
+        }
+
+        let res = result.expect("perimeter sweep should complete");
+        assert!(!calib.is_perimeter_sweep_active());
+        assert_eq!(calib.state, CalibState::Done);
+        assert_eq!(res.homing_mode, HomingMode::AbsoluteOnce);
+        assert!((res.boundary.center[0] - center_true[0]).abs() < 0.15);
+        assert!((res.boundary.center[1] - center_true[1]).abs() < 0.15);
+        let dm = res.diff_matrix.expect("empirical diff_matrix should be populated");
+        // Verify positive determinant & signs match true plant
+        let det = dm[0][0] * dm[1][1] - dm[0][1] * dm[1][0];
+        assert!(det > 0.05, "expected positive det, got {}", det);
+        assert!(dm[0][0] > 0.0 && dm[0][1] < 0.0);
+        assert!(dm[1][0] > 0.0 && dm[1][1] > 0.0);
+        for &r in &res.boundary.r_max {
+            assert!(r > 0.2, "every sector should have a positive radius, got {}", r);
+        }
     }
 }

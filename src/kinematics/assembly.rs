@@ -206,6 +206,10 @@ pub struct ActuatorAssembly<const M: usize = 4, const S: usize = 4> {
     pub outer_downsample: u32,
     /// Internal downsample counter.
     pub motion_cnt: u32,
+    /// 2x2 forward coupling matrix $\mathbf{T}$ ($\Delta \theta_j = \mathbf{T} \Delta \theta_m$).
+    pub diff_matrix: [[f32; 2]; 2],
+    /// Per-joint flag indicating direct 2-DOF joint-sensor feedback is active.
+    direct_joint_feedback: [bool; M],
 }
 
 impl<const M: usize, const S: usize> Default for ActuatorAssembly<M, S> {
@@ -233,6 +237,8 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             pid_states: [JointPidState::default(); M],
             outer_downsample: 10,
             motion_cnt: 0,
+            diff_matrix: [[0.5, 0.5], [0.5, -0.5]],
+            direct_joint_feedback: [false; M],
         }
     }
 
@@ -359,6 +365,43 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             self.sensor_angles[sensor_channel] = angle;
             self.sensor_velocities[sensor_channel] = velocity;
         }
+    }
+
+    /// Directly feed unwrapped 2-DOF joint angles and velocities into a coupled joint pair.
+    ///
+    /// Use this when a single 2-DOF output sensor (e.g. `TMAG5273`) measures `[alpha, beta]`
+    /// directly and the second motor in the pair has no independent sensor.
+    pub fn set_2dof_joint_angles(
+        &mut self,
+        j1_idx: usize,
+        j2_idx: usize,
+        angles: [f32; 2],
+        velocities: [f32; 2],
+    ) {
+        if j1_idx < M && j2_idx < M {
+            self.joints[j1_idx].present_pos = angles[0];
+            self.joints[j1_idx].present_vel = velocities[0];
+            self.joints[j2_idx].present_pos = angles[1];
+            self.joints[j2_idx].present_vel = velocities[1];
+            self.direct_joint_feedback[j1_idx] = true;
+            self.direct_joint_feedback[j2_idx] = true;
+        }
+    }
+
+    /// Clear direct 2-DOF joint feedback so `step_2dof_pair` reverts to `sensor_angles`.
+    pub fn clear_2dof_joint_feedback(&mut self, j1_idx: usize, j2_idx: usize) {
+        if j1_idx < M {
+            self.direct_joint_feedback[j1_idx] = false;
+        }
+        if j2_idx < M {
+            self.direct_joint_feedback[j2_idx] = false;
+        }
+    }
+
+    /// Set the 2x2 forward coupling matrix $\mathbf{T}$ ($\Delta \theta_j = \mathbf{T} \Delta \theta_m$)
+    /// used by `step_2dof_pair`.
+    pub fn set_2dof_diff_matrix(&mut self, matrix: [[f32; 2]; 2]) {
+        self.diff_matrix = matrix;
     }
 
     /// Restore topology configuration from flash calibration data block.
@@ -517,6 +560,7 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         motors[motor_idx].move_motor(v_cmd, clock);
     }
 
+    #[inline(never)]
     fn step_2dof_pair<MOT, C>(
         &mut self,
         m1_idx: usize,
@@ -545,13 +589,15 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             m2_idx
         };
 
-        if s1 < S {
-            self.joints[j1_idx].present_pos = self.sensor_angles[s1];
-            self.joints[j1_idx].present_vel = self.sensor_velocities[s1];
-        }
-        if s2 < S {
-            self.joints[j2_idx].present_pos = self.sensor_angles[s2];
-            self.joints[j2_idx].present_vel = self.sensor_velocities[s2];
+        if !(self.direct_joint_feedback[j1_idx] && self.direct_joint_feedback[j2_idx]) {
+            if s1 < S {
+                self.joints[j1_idx].present_pos = self.sensor_angles[s1];
+                self.joints[j1_idx].present_vel = self.sensor_velocities[s1];
+            }
+            if s2 < S {
+                self.joints[j2_idx].present_pos = self.sensor_angles[s2];
+                self.joints[j2_idx].present_vel = self.sensor_velocities[s2];
+            }
         }
 
         let err_alpha = self.joints[j1_idx].target_pos - self.joints[j1_idx].present_pos;
@@ -578,8 +624,22 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         let gear_r1 = if libm::fabsf(r1) < 1e-4 { 1.0 } else { r1 };
         let gear_r2 = if libm::fabsf(r2) < 1e-4 { 1.0 } else { r2 };
 
-        let v_m1 = gear_r1 * v_alpha + gear_r2 * v_beta;
-        let v_m2 = gear_r1 * v_alpha - gear_r2 * v_beta;
+        let a = self.diff_matrix[0][0];
+        let b = self.diff_matrix[0][1];
+        let c = self.diff_matrix[1][0];
+        let d = self.diff_matrix[1][1];
+        let det = a * d - b * c;
+        let (v_m1, v_m2) = if libm::fabsf(det) > 1e-9 {
+            let inv_det = 1.0 / det;
+            let va = gear_r1 * v_alpha;
+            let vb = gear_r2 * v_beta;
+            (inv_det * (d * va - b * vb), inv_det * (-c * va + a * vb))
+        } else {
+            (
+                gear_r1 * v_alpha + gear_r2 * v_beta,
+                gear_r1 * v_alpha - gear_r2 * v_beta,
+            )
+        };
 
         let lim1 = {
             let l = motors[m1_idx].velocity_limit();

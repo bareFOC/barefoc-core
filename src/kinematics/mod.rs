@@ -40,8 +40,9 @@ pub use calibration::{
 };
 #[cfg(feature = "kinematics-2dof")]
 pub use calibration::{
+    bin_perimeter_points_conservative, fill_unvisited_conservative, polygon_centroid,
     recover_absolute_once, wrap_pi, Autonomous2DCalibrator, Calib2DConfig, Calib2DResult,
-    HomingMode,
+    HomingMode, Unwrap2D, PERIM_SAMPLES,
 };
 pub use sensor::{AxisView, DualSensorAdapter, MockSensor2D, Sensor2D};
 pub use trajectory::{MultiTurnAccumulator, TrapezoidalTrajectory};
@@ -1296,5 +1297,39 @@ mod tests {
         assert_eq!(assembly.joint_name(2), "arm_elbow");
         assert_eq!(assembly.joint_addr(3), 13);
         assert_eq!(assembly.joint_name(3), "arm_wrist");
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    #[test]
+    fn test_actuator_assembly_2dof_direct_joint_feedback_and_diff_matrix() {
+        let clock = MockClock::new();
+        let mut assembly = ActuatorAssembly::<3, 3>::new().with_downsample(1);
+        // Pair (0, 2) = bit 0x08 (FishyServo ankle topology)
+        assembly.set_coupling_mask(0x08);
+        assert_eq!(assembly.coupling_mask(), 0x08);
+
+        let mut motors = [MockMotor::new(), MockMotor::new(), MockMotor::new()];
+        // Motor 2 has DummySensor (0.0), but we feed unwrapped 2-DOF joint angles directly
+        assembly.set_2dof_joint_angles(0, 2, [1.5, -2.0], [0.0, 0.0]);
+        // Set an asymmetric empirical diff_matrix = [[0.5, 0.0], [0.0, 0.25]]
+        // Inverse is [[2.0, 0.0], [0.0, 4.0]]
+        assembly.set_2dof_diff_matrix([[0.5, 0.0], [0.0, 0.25]]);
+
+        assembly.joints[0].pid_p = 2.0;
+        assembly.joints[0].gear_ratio = 1.0;
+        assembly.joints[2].pid_p = 1.5;
+        assembly.joints[2].gear_ratio = 1.0;
+
+        assembly.set_joint_target(0, 2.0); // err_alpha = +0.5 -> v_alpha = 1.0
+        assembly.set_joint_target(2, -1.5); // err_beta = +0.5 -> v_beta = 0.75
+
+        clock.advance(1000);
+        assembly.step_motors(&mut motors, &clock);
+
+        // v_m0 = 2.0 * 1.0 = 2.0; v_m2 = 4.0 * 0.75 = 3.0
+        assert!((motors[0].velocity - 2.0).abs() < 1e-4);
+        assert!((motors[2].velocity - 3.0).abs() < 1e-4);
+        assert!((assembly.joint_angle(0) - 1.5).abs() < 1e-5);
+        assert!((assembly.joint_angle(2) - (-2.0)).abs() < 1e-5);
     }
 }

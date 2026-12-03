@@ -95,8 +95,9 @@ impl TryFrom<u8> for CalibState {
 pub use autonomous::{AutonomousCalibrator, CalibrationConfig, CalibrationError, CalibrationResult};
 #[cfg(feature = "kinematics-2dof")]
 pub use autonomous_2d::{
+    bin_perimeter_points_conservative, fill_unvisited_conservative, polygon_centroid,
     recover_absolute_once, wrap_pi, Autonomous2DCalibrator, Calib2DConfig, Calib2DResult,
-    HomingMode,
+    HomingMode, Unwrap2D, PERIM_SAMPLES,
 };
 pub use interactive::{InteractiveCalibrator, InteractiveState};
 pub use storage::{
