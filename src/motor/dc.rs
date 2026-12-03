@@ -337,27 +337,16 @@ where
                     }
                 }
             }
-            MotionControlType::angle => {
-                self.cfg.shaft_angle_sp = target;
-                let angle_err = self.cfg.shaft_angle_sp - self.cfg.shaft_angle;
-                self.cfg.shaft_velocity_sp = self.cfg.P_angle.update(angle_err, self.clock);
-                let vel_err = self.cfg.shaft_velocity_sp - self.cfg.shaft_velocity;
-                match self.cfg.torque_controller {
-                    TorqueControlType::voltage => {
-                        self.voltage_sp = self.cfg.PID_velocity.update(vel_err, self.clock);
-                    }
-                    TorqueControlType::dc_current | TorqueControlType::foc_current => {
-                        self.current_sp = self.cfg.PID_velocity.update(vel_err, self.clock);
-                        self.voltage_sp = self.current_loop(self.current_sp);
-                    }
-                    _ => {
-                        self.voltage_sp = 0.0;
-                    }
-                }
-            }
-            MotionControlType::velocity => {
-                self.cfg.shaft_velocity_sp = target;
-                let vel_err = self.cfg.shaft_velocity_sp - self.cfg.shaft_velocity;
+            MotionControlType::angle | MotionControlType::velocity => {
+                let vel_sp = if controller == MotionControlType::angle {
+                    self.cfg.shaft_angle_sp = target;
+                    let angle_err = self.cfg.shaft_angle_sp - self.cfg.shaft_angle;
+                    self.cfg.P_angle.update(angle_err, self.clock)
+                } else {
+                    target
+                };
+                self.cfg.shaft_velocity_sp = vel_sp;
+                let vel_err = vel_sp - self.cfg.shaft_velocity;
                 match self.cfg.torque_controller {
                     TorqueControlType::voltage => {
                         self.voltage_sp = self.cfg.PID_velocity.update(vel_err, self.clock);
@@ -406,6 +395,7 @@ where
     }
 
     /// Internal current control loop. Regulates current error through `PID_current_q`.
+    #[inline(never)]
     fn current_loop(&mut self, current_sp: f32) -> f32 {
         let i_lim = self.cfg.current_limit;
         let current_sp_clamped = current_sp.clamp(-i_lim, i_lim);

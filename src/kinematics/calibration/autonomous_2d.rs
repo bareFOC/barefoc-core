@@ -45,6 +45,10 @@ pub struct Calib2DConfig {
     pub sweep_velocity: f32,
     /// Motor torque/voltage limit during probing.
     pub probe_limit: f32,
+    /// Probing current ceiling (A) when closed-loop current sensing is available.
+    pub probe_current_a: f32,
+    /// Probing voltage ceiling (V) when falling back to voltage-mode probing.
+    pub probe_voltage_v: f32,
     /// Joint-space speed below which stall is declared (rad/s).
     pub stall_vel_threshold: f32,
     /// Consecutive stall samples required to confirm a mechanical stop.
@@ -64,6 +68,8 @@ impl Default for Calib2DConfig {
         Self {
             sweep_velocity: 0.8,
             probe_limit: 2.0,
+            probe_current_a: 0.35,
+            probe_voltage_v: 4.2,
             stall_vel_threshold: 0.05,
             stall_confirm_samples: 40,
             max_radius: 2.5,
@@ -71,6 +77,39 @@ impl Default for Calib2DConfig {
             timeout_us: 5_000_000,
             coupling_jog_rad: 0.2,
         }
+    }
+}
+
+impl Calib2DConfig {
+    /// Compute the effective probing limit based on current-sense availability.
+    ///
+    /// - With current sensing (`TorqueControlType::dc_current`):
+    ///   `current_limit.min(self.probe_current_a).max(0.05)`
+    /// - Without current sensing (`TorqueControlType::voltage` fallback):
+    ///   `(voltage_limit * 0.8).min(self.probe_voltage_v).max(0.5)`
+    pub fn effective_probe_limit(
+        &self,
+        has_current_sense: bool,
+        current_limit: f32,
+        voltage_limit: f32,
+    ) -> f32 {
+        if has_current_sense {
+            current_limit.min(self.probe_current_a).max(0.05)
+        } else {
+            (voltage_limit * 0.8).min(self.probe_voltage_v).max(0.5)
+        }
+    }
+
+    /// Compute and store `self.probe_limit` based on current-sense availability.
+    pub fn resolve_probe_limit(
+        &mut self,
+        has_current_sense: bool,
+        current_limit: f32,
+        voltage_limit: f32,
+    ) -> f32 {
+        let lim = self.effective_probe_limit(has_current_sense, current_limit, voltage_limit);
+        self.probe_limit = lim;
+        lim
     }
 }
 
@@ -1835,6 +1874,157 @@ mod tests {
         assert!(dm[1][0] > 0.0 && dm[1][1] > 0.0);
         for &r in &res.boundary.r_max {
             assert!(r > 0.2, "every sector should have a positive radius, got {}", r);
+        }
+    }
+
+    #[test]
+    fn calib2d_config_resolve_probe_limit_current_and_voltage_fallback() {
+        let mut cfg = Calib2DConfig::default();
+        assert!((cfg.resolve_probe_limit(true, 1.0, 5.0) - 0.35).abs() < 1e-6);
+        assert!((cfg.probe_limit - 0.35).abs() < 1e-6);
+        assert!((cfg.resolve_probe_limit(true, 0.25, 5.0) - 0.25).abs() < 1e-6);
+
+        // Voltage fallback: (5.0 * 0.8).min(4.2) = 4.0 V, (6.0 * 0.8).min(4.2) = 4.2 V
+        assert!((cfg.resolve_probe_limit(false, 1.0, 5.0) - 4.0).abs() < 1e-6);
+        assert!((cfg.resolve_probe_limit(false, 1.0, 6.0) - 4.2).abs() < 1e-6);
+        assert!((cfg.probe_limit - 4.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn perimeter_sweep_runs_closed_loop_dc_current_within_probe_limit() {
+        use crate::math::PhaseCurrent;
+        use crate::motor::dc::{DCMotor, DummySensor};
+        use crate::motor::enums::{MotionControlType, TorqueControlType};
+        use crate::traits::current_sense::{CurrentSense, CurrentSenseBase};
+        use crate::traits::driver::{DCDriver, DCDriverParams};
+
+        struct Driver2D {
+            params: DCDriverParams,
+            voltage: f32,
+        }
+        impl Driver2D {
+            fn new() -> Self {
+                Self {
+                    params: DCDriverParams::default(),
+                    voltage: 0.0,
+                }
+            }
+        }
+        impl DCDriver for Driver2D {
+            fn init(&mut self) -> Result<(), ()> {
+                self.params.initialized = true;
+                Ok(())
+            }
+            fn enable(&mut self) {}
+            fn disable(&mut self) {}
+            fn set_pwm(&mut self, u: f32) {
+                self.voltage = u;
+            }
+            fn params(&self) -> &DCDriverParams {
+                &self.params
+            }
+            fn params_mut(&mut self) -> &mut DCDriverParams {
+                &mut self.params
+            }
+        }
+
+        struct CurrentSense2D {
+            base: CurrentSenseBase,
+            measured_a: f32,
+        }
+        impl CurrentSense2D {
+            fn new() -> Self {
+                Self {
+                    base: CurrentSenseBase::default(),
+                    measured_a: 0.0,
+                }
+            }
+        }
+        impl CurrentSense for CurrentSense2D {
+            type Error = ();
+            fn base(&self) -> &CurrentSenseBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut CurrentSenseBase {
+                &mut self.base
+            }
+            fn init(&mut self) -> Result<(), Self::Error> {
+                self.base.initialized = true;
+                Ok(())
+            }
+            fn get_phase_currents(&mut self) -> PhaseCurrent {
+                PhaseCurrent {
+                    a: self.measured_a,
+                    b: 0.0,
+                    c: 0.0,
+                }
+            }
+        }
+
+        let clock = StepClock::new();
+        let mut m1 = DCMotor::new(&clock);
+        let mut m2 = DCMotor::new(&clock);
+        m1.link_driver(Driver2D::new());
+        m2.link_driver(Driver2D::new());
+        m1.link_sensor(DummySensor::new());
+        m2.link_sensor(DummySensor::new());
+        m1.link_current_sense(CurrentSense2D::new());
+        m2.link_current_sense(CurrentSense2D::new());
+
+        let mut cfg = Calib2DConfig::default();
+        cfg.sweep_velocity = 2.5;
+        cfg.stall_confirm_samples = 4;
+        cfg.margin = 0.02;
+        let probe_i = cfg.resolve_probe_limit(true, 1.0, 5.0);
+        assert!((probe_i - 0.35).abs() < 1e-6);
+
+        for m in [&mut m1, &mut m2] {
+            m.controller = MotionControlType::torque;
+            m.torque_controller = TorqueControlType::dc_current;
+            m.current_limit = probe_i;
+            m.voltage_limit = 4.2;
+            m.LPF_current_q.set_tf(0.0);
+            m.PID_current_q.set_p(3.0);
+            m.PID_current_q.set_i(0.0);
+            m.enable();
+        }
+
+        let mut calib = Autonomous2DCalibrator::<16>::new(cfg);
+        calib.start_perimeter_sweep([0.0, 0.0], clock.now_us()).unwrap();
+
+        let mut cur_j = [0.0f32, 0.0f32];
+        let mut result = None;
+        for _ in 0..2000 {
+            let v1 = m1.driver().map(|d| d.voltage).unwrap_or(0.0);
+            let v2 = m2.driver().map(|d| d.voltage).unwrap_or(0.0);
+            if let Some(cs1) = m1.current_sense_mut() {
+                cs1.measured_a = v1 / 4.0;
+            }
+            if let Some(cs2) = m2.current_sense_mut() {
+                cs2.measured_a = v2 / 4.0;
+            }
+            let target_j = [
+                (0.25 * (v1 + v2)).clamp(-0.5, 0.5),
+                (0.25 * (v1 - v2)).clamp(-0.5, 0.5),
+            ];
+            cur_j[0] += 0.4 * (target_j[0] - cur_j[0]);
+            cur_j[1] += 0.4 * (target_j[1] - cur_j[1]);
+
+            if let Some(res) = calib
+                .step_perimeter_sweep(&mut m1, &mut m2, cur_j, &clock, true)
+                .unwrap()
+            {
+                result = Some(res);
+                break;
+            }
+            assert!(m1.current_sp.abs() <= probe_i + 1e-5);
+            assert!(m2.current_sp.abs() <= probe_i + 1e-5);
+        }
+
+        let res = result.expect("dc_current perimeter sweep should complete");
+        assert_eq!(calib.state, CalibState::Done);
+        for &r in &res.boundary.r_max {
+            assert!(r > 0.1, "expected positive radius, got {}", r);
         }
     }
 }

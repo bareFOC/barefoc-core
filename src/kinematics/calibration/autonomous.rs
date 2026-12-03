@@ -33,6 +33,10 @@ pub struct CalibrationConfig {
     pub sweep_velocity: f32,
     /// Motor current or voltage limit during limit probing.
     pub probe_limit: f32,
+    /// Probing current ceiling (A) when closed-loop current sensing is available.
+    pub probe_current_a: f32,
+    /// Probing voltage ceiling (V) when falling back to voltage-mode probing.
+    pub probe_voltage_v: f32,
     /// Velocity threshold below which stall is declared (rad/s).
     pub stall_vel_threshold: f32,
     /// Number of successive stall samples required to confirm endstop.
@@ -46,10 +50,45 @@ impl Default for CalibrationConfig {
         Self {
             sweep_velocity: 1.0,
             probe_limit: 2.0,
+            probe_current_a: 0.35,
+            probe_voltage_v: 4.2,
             stall_vel_threshold: 0.05,
             stall_confirm_samples: 50,
             timeout_us: 10_000_000, // 10 seconds
         }
+    }
+}
+
+impl CalibrationConfig {
+    /// Compute the effective probing limit based on current-sense availability.
+    ///
+    /// - With current sensing (`TorqueControlType::dc_current`):
+    ///   `current_limit.min(self.probe_current_a).max(0.05)`
+    /// - Without current sensing (`TorqueControlType::voltage` fallback):
+    ///   `(voltage_limit * 0.8).min(self.probe_voltage_v).max(0.5)`
+    pub fn effective_probe_limit(
+        &self,
+        has_current_sense: bool,
+        current_limit: f32,
+        voltage_limit: f32,
+    ) -> f32 {
+        if has_current_sense {
+            current_limit.min(self.probe_current_a).max(0.05)
+        } else {
+            (voltage_limit * 0.8).min(self.probe_voltage_v).max(0.5)
+        }
+    }
+
+    /// Compute and store `self.probe_limit` based on current-sense availability.
+    pub fn resolve_probe_limit(
+        &mut self,
+        has_current_sense: bool,
+        current_limit: f32,
+        voltage_limit: f32,
+    ) -> f32 {
+        let lim = self.effective_probe_limit(has_current_sense, current_limit, voltage_limit);
+        self.probe_limit = lim;
+        lim
     }
 }
 
@@ -553,5 +592,251 @@ impl AutonomousCalibrator {
                 return Err(CalibrationError::StallTimeout);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::PhaseCurrent;
+    use crate::motor::dc::{DCMotor, DummyCurrentSense};
+    use crate::motor::enums::{MotionControlType, TorqueControlType};
+    use crate::traits::current_sense::{CurrentSense, CurrentSenseBase};
+    use crate::traits::driver::{DCDriver, DCDriverParams};
+    use crate::traits::sensor::{Sensor, SensorBase};
+    use core::cell::Cell;
+
+    struct TestClock(Cell<u32>);
+    impl TestClock {
+        fn new() -> Self {
+            Self(Cell::new(0))
+        }
+        fn tick(&self, us: u32) {
+            self.0.set(self.0.get().wrapping_add(us));
+        }
+    }
+    impl Clock for TestClock {
+        fn now_us(&self) -> u32 {
+            self.0.get()
+        }
+    }
+
+    struct SimDCDriver {
+        params: DCDriverParams,
+        voltage: f32,
+        max_abs_voltage: f32,
+    }
+    impl SimDCDriver {
+        fn new() -> Self {
+            Self {
+                params: DCDriverParams::default(),
+                voltage: 0.0,
+                max_abs_voltage: 0.0,
+            }
+        }
+    }
+    impl DCDriver for SimDCDriver {
+        fn init(&mut self) -> Result<(), ()> {
+            self.params.initialized = true;
+            Ok(())
+        }
+        fn enable(&mut self) {}
+        fn disable(&mut self) {}
+        fn set_pwm(&mut self, u: f32) {
+            self.voltage = u;
+            let a = u.abs();
+            if a > self.max_abs_voltage {
+                self.max_abs_voltage = a;
+            }
+        }
+        fn params(&self) -> &DCDriverParams {
+            &self.params
+        }
+        fn params_mut(&mut self) -> &mut DCDriverParams {
+            &mut self.params
+        }
+    }
+
+    struct SimSensor {
+        base: SensorBase,
+        angle: f32,
+        vel: f32,
+    }
+    impl SimSensor {
+        fn new() -> Self {
+            Self {
+                base: SensorBase::default(),
+                angle: 0.0,
+                vel: 0.0,
+            }
+        }
+    }
+    impl<C: Clock> Sensor<C> for SimSensor {
+        fn base(&self) -> &SensorBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut SensorBase {
+            &mut self.base
+        }
+        fn get_sensor_angle(&self) -> f32 {
+            self.angle.rem_euclid(crate::math::_2PI)
+        }
+        fn get_velocity(&mut self) -> f32 {
+            self.vel
+        }
+    }
+
+    struct SimCurrentSense {
+        base: CurrentSenseBase,
+        measured_a: f32,
+    }
+    impl SimCurrentSense {
+        fn new() -> Self {
+            Self {
+                base: CurrentSenseBase::default(),
+                measured_a: 0.0,
+            }
+        }
+    }
+    impl CurrentSense for SimCurrentSense {
+        type Error = ();
+        fn base(&self) -> &CurrentSenseBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut CurrentSenseBase {
+            &mut self.base
+        }
+        fn init(&mut self) -> Result<(), Self::Error> {
+            self.base.initialized = true;
+            Ok(())
+        }
+        fn get_phase_currents(&mut self) -> PhaseCurrent {
+            PhaseCurrent {
+                a: self.measured_a,
+                b: 0.0,
+                c: 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_config_probe_limit_selects_current_or_lower_voltage_fallback() {
+        let mut cfg = CalibrationConfig::default();
+        assert!((cfg.effective_probe_limit(true, 1.0, 5.0) - 0.35).abs() < 1e-6);
+        assert!((cfg.effective_probe_limit(true, 0.2, 5.0) - 0.2).abs() < 1e-6);
+        // Without current sense: (5.0 * 0.8).min(4.2) = 4.0 V
+        assert!((cfg.effective_probe_limit(false, 1.0, 5.0) - 4.0).abs() < 1e-6);
+        // On 6.0 V rail: (6.0 * 0.8).min(4.2) = 4.2 V
+        assert!((cfg.resolve_probe_limit(false, 1.0, 6.0) - 4.2).abs() < 1e-6);
+        assert!((cfg.probe_limit - 4.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn limit_discovery_respects_dc_current_probe_limit() {
+        let clock = TestClock::new();
+        let mut motor = DCMotor::new(&clock);
+        motor.link_driver(SimDCDriver::new());
+        motor.link_sensor(SimSensor::new());
+        motor.link_current_sense(SimCurrentSense::new());
+
+        let mut calib = AutonomousCalibrator::new(CalibrationConfig {
+            sweep_velocity: 1.0,
+            stall_vel_threshold: 0.05,
+            stall_confirm_samples: 20,
+            ..Default::default()
+        });
+        let probe_i = calib.config.resolve_probe_limit(true, 1.0, 5.0);
+        assert!((probe_i - 0.35).abs() < 1e-6);
+
+        motor.controller = MotionControlType::velocity;
+        motor.torque_controller = TorqueControlType::dc_current;
+        motor.current_limit = probe_i;
+        motor.voltage_limit = 5.0;
+        motor.LPF_current_q.set_tf(0.0);
+        motor.LPF_velocity.set_tf(0.0);
+        motor.PID_current_q.set_p(2.0);
+        motor.PID_current_q.set_i(0.0);
+        motor.PID_velocity.set_p(1.0);
+        motor.PID_velocity.set_i(0.0);
+        let _ = motor.init();
+        motor.enable();
+
+        calib.start_discover_limits(clock.now_us());
+        let mut limits = None;
+        for _ in 0..8000 {
+            clock.tick(1000);
+            // Simulate a 4-ohm motor hitting stops at [-1.0, +1.2] rad
+            let v = motor.driver().map(|d| d.voltage).unwrap_or(0.0);
+            if let Some(cs) = motor.current_sense_mut() {
+                cs.measured_a = v / 4.0;
+            }
+            if let Some(s) = motor.sensor_mut() {
+                let next_ang = (s.angle + v * 0.001).clamp(-1.0, 1.2);
+                s.vel = (next_ang - s.angle) / 0.001;
+                s.angle = next_ang;
+            }
+            if let Some(res) = calib.step_discover_limits(&mut motor, &clock).unwrap() {
+                limits = Some(res);
+                break;
+            }
+            let clamped_i_sp = core::ops::Deref::deref(&motor).current_sp;
+            assert!(
+                clamped_i_sp.abs() <= probe_i + 1e-5,
+                "current_sp {} exceeded probe_i {}",
+                clamped_i_sp,
+                probe_i
+            );
+        }
+        let (min_p, max_p) = limits.expect("should discover 1-DOF limits");
+        assert!((min_p - (-1.0)).abs() < 0.05, "min_p={min_p}, max_p={max_p}");
+        assert!((max_p - 1.2).abs() < 0.05, "min_p={min_p}, max_p={max_p}");
+    }
+
+    #[test]
+    fn limit_discovery_voltage_fallback_caps_voltage_below_bus() {
+        let clock = TestClock::new();
+        let mut motor = DCMotor::new(&clock);
+        motor.link_driver(SimDCDriver::new());
+        motor.link_sensor(SimSensor::new());
+        motor.link_current_sense(DummyCurrentSense::new());
+
+        let mut calib = AutonomousCalibrator::new(CalibrationConfig {
+            sweep_velocity: 1.0,
+            stall_vel_threshold: 0.05,
+            stall_confirm_samples: 20,
+            ..Default::default()
+        });
+        let probe_v = calib.config.resolve_probe_limit(false, 1.0, 5.0);
+        assert!((probe_v - 4.0).abs() < 1e-6);
+
+        motor.controller = MotionControlType::velocity;
+        motor.torque_controller = TorqueControlType::voltage;
+        motor.voltage_limit = probe_v;
+        motor.LPF_velocity.set_tf(0.0);
+        motor.PID_velocity.set_p(0.5);
+        motor.PID_velocity.set_i(0.0);
+        let _ = motor.init();
+        motor.enable();
+
+        calib.start_discover_limits(clock.now_us());
+        let mut limits = None;
+        for _ in 0..8000 {
+            clock.tick(1000);
+            let v = motor.driver().map(|d| d.voltage).unwrap_or(0.0);
+            if let Some(s) = motor.sensor_mut() {
+                let next_ang = (s.angle + v * 0.001).clamp(-0.8, 0.9);
+                s.vel = (next_ang - s.angle) / 0.001;
+                s.angle = next_ang;
+            }
+            if let Some(res) = calib.step_discover_limits(&mut motor, &clock).unwrap() {
+                limits = Some(res);
+                break;
+            }
+        }
+        let (min_p, max_p) = limits.expect("should discover 1-DOF limits in voltage fallback");
+        assert!((min_p - (-0.8)).abs() < 0.05);
+        assert!((max_p - 0.9).abs() < 0.05);
+        let max_v = motor.driver().map(|d| d.max_abs_voltage).unwrap_or(0.0);
+        assert!(max_v <= 4.0 + 1e-5, "voltage {} exceeded fallback limit 4.0V", max_v);
     }
 }
