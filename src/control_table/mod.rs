@@ -35,7 +35,7 @@
 //! | 0xE0 | *(reserved)* | u8 | – | Reserved (legacy OperatingMode moved to 0x12D) |
 //! | 0xE1 | SecondaryId | u8 | RW | Secondary / group ID |
 //! | 0xE2 | *(reserved)* | u8 | – | Reserved (legacy TopologyPreset register removed) |
-//! | 0xE3 | CouplingMask | u8 | RW | Kinematics coupling bitmask: bit 0 (0,1), bit 1 (2,3), bit 2 (1,2) |
+//! | 0xE3 | CouplingMask | u8 | RW | Kinematics coupling bitmask: 0x01 (0,1), 0x02 (2,3), 0x04 (1,2), 0x08 (0,2), 0x10 (0,3), 0x20 (1,3) |
 //! | 0xE4 | HomingOffset | f32 | RW | Homing position zero offset (rad) |
 //! | 0xE8 | CurrentLimit | f32 | RW | Maximum allowable motor current (A) |
 //! | 0xEC | AccelerationLimit | f32 | RW | Maximum acceleration limit (rad/s^2) |

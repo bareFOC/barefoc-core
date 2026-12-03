@@ -30,8 +30,8 @@ pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorControl};
 #[cfg(feature = "kinematics-2dof")]
 pub use actuator::{Actuator2DOF, DualLoop2DOF, Joint2DOF};
 pub use assembly::{
-    ActuatorAssembly, CalibTelemetry, JointPidState, JointTelemetry, MotorAxisTelemetry,
-    TopologyConfig,
+    clamp_coupling_mask, clamp_coupling_mask_for_motors, ActuatorAssembly, CalibTelemetry,
+    JointPidState, JointTelemetry, MotorAxisTelemetry, TopologyConfig, COUPLING_PAIRS,
 };
 pub use calibration::{
     load_from_flash, save_to_flash, AutonomousCalibrator, CalibCommand, CalibState,
@@ -1112,11 +1112,17 @@ mod tests {
         assert_eq!(assembly.coupling_mask(), 0x03);
         assembly.set_coupling_mask(0x04);
         assert_eq!(assembly.coupling_mask(), 0x04);
-        // Bits outside 0x07 are ignored entirely.
+        // Bits outside 0x3F are ignored, and overlapping pairs are clamped in priority order.
         assembly.set_coupling_mask(0xF9);
         assert_eq!(assembly.coupling_mask(), 0x01);
-        assembly.set_coupling_mask(0x08);
+        assembly.set_coupling_mask(0xC0);
         assert_eq!(assembly.coupling_mask(), 0x00);
+        assembly.set_coupling_mask(0x09); // (0,1) | (0,2) -> (0,1) wins
+        assert_eq!(assembly.coupling_mask(), 0x01);
+        assembly.set_coupling_mask(0x28); // (0,2) | (1,3) -> disjoint, both kept
+        assert_eq!(assembly.coupling_mask(), 0x28);
+        assembly.set_coupling_mask(0x14); // (1,2) | (0,3) -> disjoint, both kept
+        assert_eq!(assembly.coupling_mask(), 0x14);
 
         // Clamped 0x05 still dispatches pair (0, 1) as a 2-DOF joint.
         assembly.set_coupling_mask(0x05);
@@ -1138,6 +1144,61 @@ mod tests {
         assert!((motors2[1].velocity - 2.0).abs() < 1e-4);
         assert!((motors2[2].velocity - (-1.5)).abs() < 1e-4);
         assert!((motors2[3].velocity - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_actuator_assembly_non_adjacent_0_2_ankle_and_1_toe() {
+        let clock = MockClock::new();
+        // Right lower leg topology: Motor 0 & Motor 2 = 2-DOF ankle, Motor 1 = 1-DOF toe.
+        let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
+        assembly.set_coupling_mask(0x08);
+        assert_eq!(assembly.coupling_mask(), 0x08);
+
+        let mut motors = [
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+        ];
+        let mut sensors = [
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+        ];
+
+        // Configure 2-DOF ankle targets on joint 0 (alpha) and joint 2 (beta),
+        // and 1-DOF toe target on joint 1.
+        for i in 0..4 {
+            assembly.joints[i].pid_p = 1.0;
+            assembly.joints[i].gear_ratio = 1.0;
+        }
+        assembly.set_joint_target(0, 2.0); // ankle alpha
+        assembly.set_joint_target(2, 0.5); // ankle beta
+        assembly.set_joint_target(1, -1.25); // toe 1-DOF
+        assembly.set_joint_target(3, 0.75); // spare 1-DOF
+
+        clock.advance(1000);
+        assembly.step_all(&mut motors, &mut sensors, &clock);
+
+        // Coupled differential (0, 2): m0 = alpha + beta = 2.5, m2 = alpha - beta = 1.5
+        assert!((motors[0].velocity - 2.5).abs() < 1e-4);
+        assert!((motors[2].velocity - 1.5).abs() < 1e-4);
+        // Independent 1-DOF toe on motor 1 & spare on motor 3
+        assert!((motors[1].velocity - (-1.25)).abs() < 1e-4);
+        assert!((motors[3].velocity - 0.75).abs() < 1e-4);
+
+        // Also verify simultaneous disjoint non-adjacent pairs: (0, 2) + (1, 3) = 0x28
+        assembly.set_coupling_mask(0x28);
+        assert_eq!(assembly.coupling_mask(), 0x28);
+        assembly.set_joint_target(1, 1.0); // pair (1,3) alpha
+        assembly.set_joint_target(3, 0.25); // pair (1,3) beta
+        clock.advance(1000);
+        assembly.step_all(&mut motors, &mut sensors, &clock);
+        assert!((motors[0].velocity - 2.5).abs() < 1e-4);
+        assert!((motors[2].velocity - 1.5).abs() < 1e-4);
+        assert!((motors[1].velocity - 1.25).abs() < 1e-4);
+        assert!((motors[3].velocity - 0.75).abs() < 1e-4);
     }
 
     #[test]

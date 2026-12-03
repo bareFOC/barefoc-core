@@ -5,20 +5,11 @@
 //! coupled differential pair. No coarse topology-preset layer is involved.
 
 use crate::common::time::Clock;
+pub use crate::control_table::table::{
+    clamp_coupling_mask, clamp_coupling_mask_for_motors, COUPLING_PAIRS,
+};
 use crate::kinematics::actuator::motor::MotorControl;
 use crate::traits::sensor::Sensor;
-
-/// Clamp a raw coupling mask to the three supported 2-DOF pair bits.
-///
-/// Bits 0 (`(0, 1)`) and 1 (`(2, 3)`) claim disjoint motors. Bit 2 (`(1, 2)`)
-/// overlaps both, so it is cleared whenever either of the other bits is set.
-fn clamp_coupling_mask(mask: u8) -> u8 {
-    let mut mask = mask & 0x07;
-    if (mask & 0x04) != 0 && (mask & 0x03) != 0 {
-        mask &= !0x04;
-    }
-    mask
-}
 
 /// Flash-serializable configuration structure for joint coupling and sensor mapping.
 #[repr(C)]
@@ -26,7 +17,7 @@ fn clamp_coupling_mask(mask: u8) -> u8 {
 pub struct TopologyConfig {
     /// Routing map assigning sensor channel indices to motor/joint indices.
     pub sensor_map: [u8; 4],
-    /// Coupling bitmask indicating coupled 2-DOF motor pairs (bits `0x01`, `0x02`, `0x04`).
+    /// Coupling bitmask indicating coupled 2-DOF motor pairs (`0x01..=0x20`).
     pub coupling_mask: u8,
 }
 
@@ -251,13 +242,14 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         self
     }
 
-    /// Set the active coupling bitmask, clamping to valid 2-DOF pair bits.
+    /// Set the active coupling bitmask, clamping to non-overlapping 2-DOF pair bits.
     ///
-    /// Bit 0 (`0x01`) couples motors `(0, 1)`, bit 1 (`0x02`) couples `(2, 3)`,
-    /// and bit 2 (`0x04`) couples `(1, 2)`. The overlapping bit 2 is cleared
-    /// when bit 0 or bit 1 is also set.
+    /// Supports all 6 unordered motor pairs on a 4-channel assembly:
+    /// `0x01` `(0,1)`, `0x02` `(2,3)`, `0x04` `(1,2)`, `0x08` `(0,2)`,
+    /// `0x10` `(0,3)`, and `0x20` `(1,3)`. Overlapping bits are cleared in
+    /// [`COUPLING_PAIRS`] priority order.
     pub fn set_coupling_mask(&mut self, mask: u8) {
-        self.topology.coupling_mask = clamp_coupling_mask(mask);
+        self.topology.coupling_mask = clamp_coupling_mask_for_motors(mask, M);
     }
 
     /// Get the active coupling bitmask.
@@ -269,7 +261,7 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
     /// Set full topology configuration including sensor map and coupling bitmask.
     pub fn set_topology_config(&mut self, config: TopologyConfig) {
         let mut config = config;
-        config.coupling_mask = clamp_coupling_mask(config.coupling_mask);
+        config.coupling_mask = clamp_coupling_mask_for_motors(config.coupling_mask, M);
         self.topology = config;
         for (i, &s) in config.sensor_map.iter().enumerate().take(M) {
             self.motors[i].sensor_channel = s;
@@ -432,9 +424,8 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
 
     /// Execute medium-speed outer joint position loop based on the coupling bitmask.
     ///
-    /// Bit 0 couples `(0, 1)`, bit 1 couples `(2, 3)`, and bit 2 couples `(1, 2)`
-    /// as 2-DOF joints. Every motor not claimed by an active bit runs as an
-    /// independent 1-DOF joint.
+    /// Dispatches all active non-overlapping 2-DOF pairs from [`COUPLING_PAIRS`]
+    /// and runs every remaining unclaimed motor as an independent 1-DOF joint.
     pub fn step_outer<MOT, C>(
         &mut self,
         motors: &mut [MOT],
@@ -445,25 +436,25 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         C: Clock,
     {
         let mask = self.topology.coupling_mask;
+        let active_motors = M.min(motors.len());
         let mut handled = [false; M];
 
-        if (mask & 0x01) != 0 && M >= 2 && motors.len() >= 2 {
-            self.step_2dof_pair(0, 1, 0, 1, motors, clock);
-            handled[0] = true;
-            handled[1] = true;
-        }
-        if (mask & 0x02) != 0 && M >= 4 && motors.len() >= 4 {
-            self.step_2dof_pair(2, 3, 2, 3, motors, clock);
-            handled[2] = true;
-            handled[3] = true;
-        }
-        if (mask & 0x04) != 0 && M >= 3 && motors.len() >= 3 && !handled[1] && !handled[2] {
-            self.step_2dof_pair(1, 2, 1, 2, motors, clock);
-            handled[1] = true;
-            handled[2] = true;
+        for &(bit, a, b) in &COUPLING_PAIRS {
+            let ia = a as usize;
+            let ib = b as usize;
+            if (mask & bit) != 0
+                && ia < active_motors
+                && ib < active_motors
+                && !handled[ia]
+                && !handled[ib]
+            {
+                self.step_2dof_pair(ia, ib, ia, ib, motors, clock);
+                handled[ia] = true;
+                handled[ib] = true;
+            }
         }
 
-        for i in 0..M.min(motors.len()) {
+        for i in 0..active_motors {
             if !handled[i] {
                 self.step_1dof_joint(i, i, motors, clock);
             }

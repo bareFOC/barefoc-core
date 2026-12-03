@@ -1048,21 +1048,25 @@ use super::*;
         assert_eq!(REG_COUPLING_MASK, 0xE3);
         assert_eq!(table.coupling_mask(), 0x00);
 
-        for mask in [0x01u8, 0x02, 0x03, 0x04] {
+        for mask in [0x01u8, 0x02, 0x03, 0x04, 0x08, 0x10, 0x14, 0x20, 0x28] {
             table.set_coupling_mask(mask);
             assert_eq!(table.coupling_mask(), mask);
             assert_eq!(table.read_u8(REG_COUPLING_MASK), mask);
         }
 
-        // Overlapping bit 2 is cleared when bit 0 or bit 1 is set.
+        // Overlapping pairs are cleared in priority order.
         table.set_coupling_mask(0x05);
         assert_eq!(table.coupling_mask(), 0x01);
         table.set_coupling_mask(0x06);
         assert_eq!(table.coupling_mask(), 0x02);
         table.set_coupling_mask(0x07);
         assert_eq!(table.coupling_mask(), 0x03);
-        // Bits outside 0x07 are ignored.
-        table.set_coupling_mask(0xF0);
+        table.set_coupling_mask(0x09);
+        assert_eq!(table.coupling_mask(), 0x01);
+        table.set_coupling_mask(0x30);
+        assert_eq!(table.coupling_mask(), 0x10);
+        // Bits outside 0x3F are ignored.
+        table.set_coupling_mask(0xC0);
         assert_eq!(table.coupling_mask(), 0x00);
     }
 

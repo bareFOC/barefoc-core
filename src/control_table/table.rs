@@ -1,5 +1,51 @@
 use super::registers::*;
 
+/// Canonical table of all 6 unordered 2-DOF motor pairs on a 4-channel controller.
+///
+/// Each entry is `(bit_mask, motor_a, motor_b)` in clamping priority order:
+/// - `0x01`: `(0, 1)`
+/// - `0x02`: `(2, 3)`
+/// - `0x04`: `(1, 2)`
+/// - `0x08`: `(0, 2)`
+/// - `0x10`: `(0, 3)`
+/// - `0x20`: `(1, 3)`
+pub const COUPLING_PAIRS: [(u8, u8, u8); 6] = [
+    (0x01, 0, 1),
+    (0x02, 2, 3),
+    (0x04, 1, 2),
+    (0x08, 0, 2),
+    (0x10, 0, 3),
+    (0x20, 1, 3),
+];
+
+/// Clamp a raw coupling mask for `n_motors` channels, enforcing non-overlapping 2-DOF pairs.
+///
+/// Bits outside `0x3F` (`COUPLING_PAIRS`) and pairs referencing motors `>= n_motors`
+/// are ignored. When multiple requested bits share a motor, earlier entries in
+/// [`COUPLING_PAIRS`] take precedence and overlapping bits are cleared.
+pub const fn clamp_coupling_mask_for_motors(mask: u8, n_motors: usize) -> u8 {
+    let mut out = 0u8;
+    let mut used = 0u8;
+    let mut i = 0;
+    while i < COUPLING_PAIRS.len() {
+        let (bit, a, b) = COUPLING_PAIRS[i];
+        if (mask & bit) != 0 && (a as usize) < n_motors && (b as usize) < n_motors {
+            let pair_motors = (1u8 << a) | (1u8 << b);
+            if (used & pair_motors) == 0 {
+                out |= bit;
+                used |= pair_motors;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Clamp a raw coupling mask to non-overlapping 2-DOF pair bits for a 4-motor assembly.
+pub const fn clamp_coupling_mask(mask: u8) -> u8 {
+    clamp_coupling_mask_for_motors(mask, 4)
+}
+
 /// Standardized 512-byte Control Table data structure.
 #[derive(Clone, Copy)]
 pub struct ControlTable {
@@ -782,17 +828,13 @@ impl ControlTable {
         self.read_u8(REG_COUPLING_MASK)
     }
 
-    /// Write the kinematics coupling bitmask to `0xE3`, clamping to valid pair bits.
+    /// Write the kinematics coupling bitmask to `0xE3`, clamping to non-overlapping 2-DOF pair bits.
     ///
-    /// Bit 0 (`0x01`) couples `(0, 1)`, bit 1 (`0x02`) couples `(2, 3)`, and
-    /// bit 2 (`0x04`) couples `(1, 2)` as 2-DOF joints. The overlapping bit 2
-    /// is cleared when bit 0 or bit 1 is set; bits above `0x07` are ignored.
+    /// Supports all 6 unordered motor pairs: `0x01` `(0,1)`, `0x02` `(2,3)`,
+    /// `0x04` `(1,2)`, `0x08` `(0,2)`, `0x10` `(0,3)`, and `0x20` `(1,3)`.
+    /// Overlapping pairs are cleared in priority order; bits above `0x3F` are ignored.
     pub fn set_coupling_mask(&mut self, mask: u8) {
-        let mut mask = mask & 0x07;
-        if (mask & 0x04) != 0 && (mask & 0x03) != 0 {
-            mask &= !0x04;
-        }
-        self.write_u8(REG_COUPLING_MASK, mask);
+        self.write_u8(REG_COUPLING_MASK, clamp_coupling_mask(mask));
     }
 
     pub fn torque_enable(&self) -> bool {
