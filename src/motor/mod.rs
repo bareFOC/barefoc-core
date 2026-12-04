@@ -22,7 +22,13 @@ pub mod calibration;
 pub mod dc;
 pub mod enums;
 pub mod hybrid_stepper;
+pub mod sensorless;
 pub mod stepper;
 
 pub use calibration::{CalibrationError, CalibrationStateMachine, CalibrationStep};
 pub use enums::MotorStatus;
+pub use sensorless::{
+    sector_expected_edge, sector_floating_phase, BemfConfig, BemfEdge, BemfFault, BemfStepEvent,
+    BemfZeroCrossDetector, FloatingPhase, SensorlessConfig, SensorlessController, SensorlessOutput,
+    SensorlessState, SineStartMode,
+};
