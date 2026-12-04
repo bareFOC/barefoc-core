@@ -19,6 +19,7 @@
 pub mod base;
 pub mod bldc;
 pub mod calibration;
+pub mod commissioning;
 pub mod dc;
 pub mod enums;
 pub mod hybrid_stepper;
@@ -26,6 +27,10 @@ pub mod observer;
 pub mod sensorless;
 pub mod stepper;
 
+pub use commissioning::{
+    fit_axis_inductance, fit_didt, run_didt_sweep, CommissioningMotor, CommissioningResult,
+    DiDtFit, DiDtPoint, MotorProfile, SweepConfig, MAX_AXIS_POINTS, MAX_SWEEP_POINTS,
+};
 pub use calibration::{
     evaluate_saliency_gate, CalibrationError, CalibrationStateMachine, CalibrationStep,
     MotorCharacterization, RecommendedSensorlessMode, SaliencyGateResult,

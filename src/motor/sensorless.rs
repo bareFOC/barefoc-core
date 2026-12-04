@@ -87,6 +87,14 @@ pub struct BemfConfig {
     pub hysteresis_v: f32,
     /// Initial 60° commutation interval seed in microseconds.
     pub initial_commutation_interval_us: u32,
+    /// Enable CSA zero-current demagnetization arming. When the freshly
+    /// de-energized phase freewheel current has collapsed below
+    /// `i_zero_thresh_a`, the zero-crossing detector arms immediately instead
+    /// of waiting out the fixed proportional blanking window (AM32-style).
+    pub csa_demag_arming_enabled: bool,
+    /// Absolute floating-phase current threshold (Amps) below which the
+    /// detector is armed: `|i_float| < I_zero_thresh`.
+    pub i_zero_thresh_a: f32,
 }
 
 impl Default for BemfConfig {
@@ -101,6 +109,8 @@ impl Default for BemfConfig {
             max_blind_retries: 6,
             hysteresis_v: 0.02,
             initial_commutation_interval_us: 2_000,
+            csa_demag_arming_enabled: true,
+            i_zero_thresh_a: 0.15,
         }
     }
 }
@@ -253,6 +263,21 @@ impl BemfZeroCrossDetector {
     /// When `sample` is `None` (no new ADC conversion yet), pending scheduled commutations
     /// and BEMF timeouts are still evaluated without disturbing zero-cross filtering.
     pub fn update_sample(&mut self, now_us: u64, sample: Option<(f32, f32)>) -> BemfStepEvent {
+        self.update_sample_with_current(now_us, sample, None)
+    }
+
+    /// Updates the detector with an optional BEMF sample plus the current in the
+    /// just-commutated floating phase (Amps), used for CSA zero-current demag
+    /// arming.
+    ///
+    /// Hardware source: `source/Arduino-FOC-drivers` 6-step demagnetization
+    /// blanking, extended with the AM32 CSA arming gate.
+    pub fn update_sample_with_current(
+        &mut self,
+        now_us: u64,
+        sample: Option<(f32, f32)>,
+        i_float_a: Option<f32>,
+    ) -> BemfStepEvent {
         if self.faulted {
             return BemfStepEvent::Fault(BemfFault::StuckOrDesync);
         }
@@ -293,7 +318,17 @@ impl BemfZeroCrossDetector {
             self.config.min_blanking_us as u64
         };
 
-        if elapsed_us < blanking_us {
+        // CSA zero-current arming: as soon as the de-energized phase flyback
+        // current has decayed below the threshold the floating terminal carries
+        // a clean BEMF, so the fixed blanking timer is no longer needed.
+        let csa_armed = match i_float_a {
+            Some(i) if self.config.csa_demag_arming_enabled => {
+                libm::fabsf(i) < libm::fabsf(self.config.i_zero_thresh_a)
+            }
+            _ => false,
+        };
+
+        if elapsed_us < blanking_us && !csa_armed {
             self.consecutive_match_count = 0;
             return BemfStepEvent::None;
         }
@@ -414,6 +449,22 @@ pub struct SensorlessConfig {
     pub ramp_accel_elec_rad_s2: f32,
     /// BEMF zero-crossing detector configuration.
     pub bemf: BemfConfig,
+    /// Bus-voltage knee (Volts) below which `I_q,limit` starts folding back.
+    pub vbus_knee_v: f32,
+    /// Bus-voltage cutoff (Volts) at which `I_q,limit` has folded back to zero.
+    pub vbus_cutoff_v: f32,
+    /// Enable live `V_bus`-droop `I_q,limit` foldback (5 V bench-rail protection).
+    pub vbus_foldback_enabled: bool,
+    /// Active-power `I/f` damping gain `k_d` in (rad/s)/V.
+    pub active_power_damping_kd: f32,
+    /// First-order high-pass filter coefficient for `u_q` (`0.5..=0.999`).
+    pub active_power_damping_alpha: f32,
+    /// Bumpless shadow-observer handover blend duration in microseconds.
+    pub handover_blend_us: u32,
+    /// Closed-loop `Trapezoid_120` peak current limit (Amps, `<= 0` disables).
+    pub trap_current_limit_a: f32,
+    /// `Trapezoid_120` current-limit foldback gain (V/A).
+    pub trap_current_kp: f32,
 }
 
 impl Default for SensorlessConfig {
@@ -435,6 +486,49 @@ impl Default for SensorlessConfig {
             auto_recover_on_desync: true,
             ramp_accel_elec_rad_s2: 400.0,
             bemf: BemfConfig::default(),
+            vbus_knee_v: 4.7,
+            vbus_cutoff_v: 4.35,
+            vbus_foldback_enabled: true,
+            active_power_damping_kd: 0.0,
+            active_power_damping_alpha: 0.99,
+            handover_blend_us: 50_000,
+            trap_current_limit_a: 0.0,
+            trap_current_kp: 0.5,
+        }
+    }
+}
+
+/// Live `V0`-valley measurement bundle fed to [`SensorlessController`].
+///
+/// Fuses the `TIM1_TRGO` injected `CS_A/B/C` frame (Park `(i_d, i_q)`), the
+/// `TIM1_TRGO2` regular `PH_A/B/C` + `COMMON` frame (BEMF), and the live
+/// `V_bus` estimate so the controller can run the current loop, the droop
+/// foldback and the CSA-gated zero-crossing detector from one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorlessSample {
+    /// Park q-axis current in Amps (from `CS_A/B/C`).
+    pub i_q: f32,
+    /// Park d-axis current in Amps.
+    pub i_d: f32,
+    /// `true` when `i_q` / `i_d` carry a real measurement.
+    pub i_q_valid: bool,
+    /// Live bus voltage in Volts (`<= 0.0` keeps the previous estimate).
+    pub v_bus: f32,
+    /// Current in the just-commutated floating phase (Amps), for CSA demag arming.
+    pub i_float_a: Option<f32>,
+    /// Floating-phase `(phase_v, common_v)` BEMF sample when a conversion completed.
+    pub bemf: Option<(f32, f32)>,
+}
+
+impl Default for SensorlessSample {
+    fn default() -> Self {
+        Self {
+            i_q: 0.0,
+            i_d: 0.0,
+            i_q_valid: false,
+            v_bus: 0.0,
+            i_float_a: None,
+            bemf: None,
         }
     }
 }
@@ -473,12 +567,26 @@ pub struct SensorlessController {
     elec_vel: f32,
     current_integral: f32,
     closed_loop_uq: f32,
+    /// Shadow zero-crossing detector kept warm during `I/f` for bumpless handover.
+    shadow_bemf: BemfZeroCrossDetector,
+    i_q: f32,
+    i_d: f32,
+    v_bus: f32,
+    iq_limit_a: f32,
+    uq_hpf: f32,
+    uq_prev: f32,
+    damping_primed: bool,
+    omega_damp: f32,
+    trap_current_scale: f32,
+    handover_blend_start_us: Option<u64>,
+    handover_uq_from: f32,
 }
 
 impl SensorlessController {
     /// Creates a new `SensorlessController` in `Idle` state.
     pub fn new(config: SensorlessConfig) -> Self {
         let bemf = BemfZeroCrossDetector::new(config.bemf);
+        let shadow_bemf = BemfZeroCrossDetector::new(config.bemf);
         Self {
             config,
             state: SensorlessState::Idle,
@@ -489,6 +597,18 @@ impl SensorlessController {
             elec_vel: 0.0,
             current_integral: 0.0,
             closed_loop_uq: config.start_voltage_vf,
+            shadow_bemf,
+            i_q: 0.0,
+            i_d: 0.0,
+            v_bus: 0.0,
+            iq_limit_a: libm::fabsf(config.start_current_if),
+            uq_hpf: 0.0,
+            uq_prev: 0.0,
+            damping_primed: false,
+            omega_damp: 0.0,
+            trap_current_scale: 1.0,
+            handover_blend_start_us: None,
+            handover_uq_from: 0.0,
         }
     }
 
@@ -502,6 +622,54 @@ impl SensorlessController {
     #[inline]
     pub fn bemf(&self) -> &BemfZeroCrossDetector {
         &self.bemf
+    }
+
+    /// Returns the shadow detector kept warm during `I/f` for the handover.
+    #[inline]
+    pub fn shadow_bemf(&self) -> &BemfZeroCrossDetector {
+        &self.shadow_bemf
+    }
+
+    /// Returns the live (droop-derated) q-axis current limit in Amps.
+    #[inline]
+    pub fn iq_limit_a(&self) -> f32 {
+        self.iq_limit_a
+    }
+
+    /// Returns the active-power damping term `Δω_damp` in rad/s.
+    #[inline]
+    pub fn active_power_damping_rad_s(&self) -> f32 {
+        self.omega_damp
+    }
+
+    /// Returns the last live bus voltage seen by the controller in Volts.
+    #[inline]
+    pub fn v_bus(&self) -> f32 {
+        self.v_bus
+    }
+
+    /// `I_q,limit` droop derating factor in `[0.0, 1.0]` for the live `V_bus`.
+    ///
+    /// `1.0` at or above `vbus_knee_v`, linearly falling to `0.0` at
+    /// `vbus_cutoff_v`, so a sagging 5 V bench rail folds the current command
+    /// back before the MCU / SWD link browns out.
+    #[inline]
+    pub fn vbus_derate(&self) -> f32 {
+        if !self.config.vbus_foldback_enabled || self.v_bus <= 0.0 {
+            return 1.0;
+        }
+        let knee = self.config.vbus_knee_v;
+        let cutoff = self.config.vbus_cutoff_v;
+        if knee <= cutoff {
+            return 1.0;
+        }
+        if self.v_bus >= knee {
+            1.0
+        } else if self.v_bus <= cutoff {
+            0.0
+        } else {
+            (self.v_bus - cutoff) / (knee - cutoff)
+        }
     }
 
     /// Clears a `Fault` state and returns to `Idle`.
@@ -554,12 +722,69 @@ impl SensorlessController {
         measured_iq_amps: Option<f32>,
         bemf_sample: Option<(f32, f32)>,
     ) -> SensorlessOutput {
+        let mut sample = SensorlessSample {
+            v_bus: self.v_bus,
+            bemf: bemf_sample,
+            ..Default::default()
+        };
+        if let Some(iq) = measured_iq_amps {
+            sample.i_q = iq;
+            sample.i_q_valid = true;
+        }
+        self.step_with_measurement(now_us, target_elec_velocity_rad_s, sample)
+    }
+
+    /// Advances the sensorless controller with a full [SensorlessSample] bundle.
+    ///
+    /// CS_A/B/C -> Park i_q closes the CurrentIf / Trapezoid_120 current loops,
+    /// the live V_bus drives the I_q,limit droop foldback, and bemf plus
+    /// i_float_a feed the CSA-gated zero-crossing detector.
+    pub fn step_with_measurement(
+        &mut self,
+        now_us: u64,
+        target_elec_velocity_rad_s: f32,
+        sample: SensorlessSample,
+    ) -> SensorlessOutput {
+        self.i_q = sample.i_q;
+        self.i_d = sample.i_d;
+        if sample.v_bus > 0.0 {
+            self.v_bus = sample.v_bus;
+        }
+        self.iq_limit_a = libm::fabsf(self.config.start_current_if) * self.vbus_derate();
+        if let Some(bemf) = sample.bemf {
+            let _ = self
+                .shadow_bemf
+                .update_sample_with_current(now_us, Some(bemf), sample.i_float_a);
+        }
+        let measured = if sample.i_q_valid {
+            Some(sample.i_q)
+        } else {
+            None
+        };
+        self.step_inner(
+            now_us,
+            target_elec_velocity_rad_s,
+            measured,
+            sample.bemf,
+            sample.i_float_a,
+        )
+    }
+
+    /// Shared state-machine tick for step, step_with_sample and
+    /// step_with_measurement.
+    fn step_inner(
+        &mut self,
+        now_us: u64,
+        target_elec_velocity_rad_s: f32,
+        measured_iq_amps: Option<f32>,
+        bemf_sample: Option<(f32, f32)>,
+        i_float_a: Option<f32>,
+    ) -> SensorlessOutput {
         let dt_s = match self.last_step_us {
             Some(prev) => ((now_us.saturating_sub(prev)) as f32 * 1e-6).clamp(0.0, 0.05),
             None => 0.0,
         };
         self.last_step_us = Some(now_us);
-
         match self.state {
             SensorlessState::Idle => {
                 if libm::fabsf(target_elec_velocity_rad_s) > 0.1 {
@@ -598,6 +823,13 @@ impl SensorlessController {
                     self.elec_angle = 0.0;
                     self.elec_vel = dir * self.config.min_elec_velocity_rad_s;
                     self.current_integral = 0.0;
+                    // Seed the shadow observer into the same sector frame.
+                    self.shadow_bemf.reset(
+                        0,
+                        dir >= 0.0,
+                        now_us,
+                        self.config.bemf.initial_commutation_interval_us.max(100),
+                    );
                     let uq = self.compute_sine_uq(measured_iq_amps, dt_s);
                     return SensorlessOutput {
                         state: self.state,
@@ -673,18 +905,41 @@ impl SensorlessController {
 
                 if crossed_zero {
                     let interval_us = ((_PI_3 / libm::fabsf(self.elec_vel).max(1.0)) * 1e6) as u32;
-                    self.bemf.reset(0, forward, now_us, interval_us);
+                    // Bumpless shadow-observer handover: seed the primary detector
+                    // from the shadow sector once it has locked onto a
+                    // zero-crossing within one 60 degree sector of the I/f angle.
+                    let mut sector = 0u8;
+                    if self.shadow_bemf.zc_count() > 0 {
+                        let mut diff = self.shadow_bemf.sector_electrical_angle() - self.elec_angle;
+                        while diff > _PI {
+                            diff -= _2PI;
+                        }
+                        while diff < -_PI {
+                            diff += _2PI;
+                        }
+                        if libm::fabsf(diff) < _PI_3 {
+                            sector = self.shadow_bemf.sector();
+                        }
+                    }
+                    self.bemf.reset(sector, forward, now_us, interval_us);
                     self.closed_loop_uq = uq;
+                    self.trap_current_scale = 1.0;
+                    self.handover_uq_from = uq;
+                    self.handover_blend_start_us = if self.config.handover_blend_us > 0 {
+                        Some(now_us)
+                    } else {
+                        None
+                    };
                     self.state = SensorlessState::BemfClosedLoop;
                     self.state_enter_us = now_us;
                     return SensorlessOutput {
                         state: self.state,
                         modulation: FOCModulationType::Trapezoid_120,
                         phases_enabled: true,
-                        electrical_angle: 0.0,
+                        electrical_angle: self.bemf.sector_electrical_angle(),
                         uq: self.closed_loop_uq,
                         ud: 0.0,
-                        sector: 0,
+                        sector: self.bemf.sector(),
                         estimated_elec_velocity_rad_s: self.bemf.estimated_electrical_velocity(),
                     };
                 }
@@ -727,7 +982,9 @@ impl SensorlessController {
                     };
                 }
 
-                let event = self.bemf.update_sample(now_us, bemf_sample);
+                let event = self
+                    .bemf
+                    .update_sample_with_current(now_us, bemf_sample, i_float_a);
                 if let BemfStepEvent::Fault(fault) = event {
                     if self.config.auto_recover_on_desync
                         && libm::fabsf(target_elec_velocity_rad_s) > 0.1
@@ -762,12 +1019,13 @@ impl SensorlessController {
                     };
                 }
 
+                let uq = self.closed_loop_uq_limited(now_us);
                 SensorlessOutput {
                     state: self.state,
                     modulation: FOCModulationType::Trapezoid_120,
                     phases_enabled: true,
                     electrical_angle: self.bemf.sector_electrical_angle(),
-                    uq: self.closed_loop_uq,
+                    uq,
                     ud: 0.0,
                     sector: self.bemf.sector(),
                     estimated_elec_velocity_rad_s: self.bemf.estimated_electrical_velocity(),
@@ -787,6 +1045,11 @@ impl SensorlessController {
     }
 
     fn advance_sine_kinematics(&mut self, target_elec_vel: f32, dt_s: f32) {
+        // Active-power damping: a rising u_q (rising input power) slows the
+        // I/f ramp, suppressing the classic start-up power surge:
+        // omega_damp = -k_d * HPF(u_q).
+        let damp_span = 0.5 * libm::fabsf(self.elec_vel);
+        let target_elec_vel = target_elec_vel + self.omega_damp.clamp(-damp_span, damp_span);
         let max_delta = self.config.ramp_accel_elec_rad_s2 * dt_s;
         let diff = target_elec_vel - self.elec_vel;
         if libm::fabsf(diff) <= max_delta {
@@ -802,12 +1065,15 @@ impl SensorlessController {
     fn compute_sine_uq(&mut self, measured_iq_amps: Option<f32>, dt_s: f32) -> f32 {
         let dir = if self.elec_vel >= 0.0 { 1.0 } else { -1.0 };
         let limit = libm::fabsf(self.config.voltage_limit);
-        match self.config.sine_start_mode {
+        let uq = match self.config.sine_start_mode {
             SineStartMode::VoltageVf => {
                 (dir * libm::fabsf(self.config.start_voltage_vf)).clamp(-limit, limit)
             }
             SineStartMode::CurrentIf => {
-                let target_iq = dir * libm::fabsf(self.config.start_current_if);
+                // I_q,limit folds back with the live V_bus droop so a sagging
+                // 5 V bench rail can never brown out the MCU / SWD link.
+                let target_iq =
+                    dir * libm::fabsf(self.config.start_current_if).min(self.iq_limit_a);
                 match measured_iq_amps {
                     Some(iq) => {
                         let err = target_iq - iq;
@@ -821,7 +1087,53 @@ impl SensorlessController {
                     None => (target_iq * self.config.phase_resistance).clamp(-limit, limit),
                 }
             }
+        };
+        self.update_active_power_damping(uq);
+        uq
+    }
+
+    /// First-order high-pass filter on u_q feeding the active-power damping
+    /// term omega_damp = -k_d * HPF(u_q).
+    fn update_active_power_damping(&mut self, uq: f32) {
+        let alpha = self.config.active_power_damping_alpha.clamp(0.5, 0.999);
+        if self.damping_primed {
+            self.uq_hpf = alpha * (self.uq_hpf + uq - self.uq_prev);
+        } else {
+            self.uq_hpf = 0.0;
+            self.damping_primed = true;
         }
+        self.uq_prev = uq;
+        self.omega_damp = -self.config.active_power_damping_kd * self.uq_hpf;
+    }
+
+    /// Closed-loop Trapezoid_120 voltage command with the peak-current limit and
+    /// the 50 ms bumpless handover blend applied.
+    fn closed_loop_uq_limited(&mut self, now_us: u64) -> f32 {
+        let limit = self.config.trap_current_limit_a;
+        let mut uq = self.closed_loop_uq;
+        if limit > 0.0 {
+            let over = libm::fabsf(self.i_q) - limit;
+            let target_scale = if over > 0.0 {
+                (1.0 - self.config.trap_current_kp * over).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.trap_current_scale += 0.25 * (target_scale - self.trap_current_scale);
+            uq *= self.trap_current_scale;
+        }
+        if let Some(start) = self.handover_blend_start_us {
+            let blend = if self.config.handover_blend_us == 0 {
+                1.0
+            } else {
+                (now_us.saturating_sub(start) as f32 / self.config.handover_blend_us as f32)
+                    .clamp(0.0, 1.0)
+            };
+            if blend >= 1.0 {
+                self.handover_blend_start_us = None;
+            }
+            uq = self.handover_uq_from + blend * (uq - self.handover_uq_from);
+        }
+        uq
     }
 }
 
@@ -930,6 +1242,8 @@ mod tests {
             max_blind_retries: 4,
             hysteresis_v: 0.05,
             initial_commutation_interval_us: 1_000,
+            csa_demag_arming_enabled: true,
+            i_zero_thresh_a: 0.15,
         };
         let mut det = BemfZeroCrossDetector::new(cfg);
         det.reset(0, true, 0, 1_000);
@@ -1047,5 +1361,146 @@ mod tests {
             assert_eq!(out_reentry.state, SensorlessState::SineSlowStart);
             assert_eq!(out_reentry.modulation, FOCModulationType::SpaceVectorPWM);
         }
+    }
+
+    fn sample_vbus(v_bus: f32, i_q: f32) -> SensorlessSample {
+        SensorlessSample {
+            i_q,
+            i_q_valid: true,
+            v_bus,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vbus_droop_foldback_derates_iq_limit() {
+        let cfg = SensorlessConfig {
+            align_time_us: 1_000,
+            start_current_if: 4.0,
+            current_kp: 0.0,
+            current_ki: 0.0,
+            phase_resistance: 1.0,
+            voltage_limit: 5.0,
+            vbus_knee_v: 4.7,
+            vbus_cutoff_v: 4.35,
+            ..Default::default()
+        };
+        let mut ctrl = SensorlessController::new(cfg);
+
+        let healthy = ctrl.step_with_measurement(0, 200.0, sample_vbus(5.0, 0.0));
+        assert_eq!(healthy.state, SensorlessState::Align);
+        assert!((ctrl.iq_limit_a() - 4.0).abs() < 1e-5);
+        assert!((ctrl.vbus_derate() - 1.0).abs() < 1e-6);
+
+        // Half-way between V_knee and V_cutoff -> half the current limit.
+        let sag = ctrl.step_with_measurement(1_000, 200.0, sample_vbus(4.525, 0.0));
+        assert_eq!(sag.state, SensorlessState::SineSlowStart);
+        assert!((ctrl.vbus_derate() - 0.5).abs() < 0.02, "derate={}", ctrl.vbus_derate());
+        assert!((ctrl.iq_limit_a() - 2.0).abs() < 0.08, "limit={}", ctrl.iq_limit_a());
+
+        // Below V_cutoff the q-axis current target is fully folded back.
+        let brown = ctrl.step_with_measurement(2_000, 200.0, sample_vbus(4.30, 0.0));
+        assert_eq!(ctrl.vbus_derate(), 0.0);
+        assert_eq!(ctrl.iq_limit_a(), 0.0);
+        assert!(brown.uq.abs() < 1e-3, "uq={}", brown.uq);
+    }
+
+    #[test]
+    fn active_power_damping_slows_ramp_on_uq_step() {
+        let cfg = SensorlessConfig {
+            align_time_us: 1_000,
+            start_current_if: 2.0,
+            current_kp: 1.0,
+            current_ki: 0.0,
+            phase_resistance: 1.0,
+            voltage_limit: 5.0,
+            active_power_damping_kd: 0.5,
+            active_power_damping_alpha: 0.9,
+            ramp_accel_elec_rad_s2: 2_000.0,
+            ..Default::default()
+        };
+        let mut ctrl = SensorlessController::new(cfg);
+        ctrl.step_with_measurement(0, 200.0, sample_vbus(5.0, 2.0));
+        let matched = ctrl.step_with_measurement(1_000, 200.0, sample_vbus(5.0, 2.0));
+        assert!((matched.uq - 2.0).abs() < 0.2, "uq={}", matched.uq);
+        assert_eq!(ctrl.active_power_damping_rad_s(), 0.0);
+
+        // The measured current collapses -> u_q steps up -> damping kicks in.
+        let stepped = ctrl.step_with_measurement(2_000, 200.0, sample_vbus(5.0, -2.0));
+        assert!(stepped.uq > matched.uq + 2.0, "uq={}", stepped.uq);
+        ctrl.step_with_measurement(3_000, 200.0, sample_vbus(5.0, -2.0));
+        assert!(
+            ctrl.active_power_damping_rad_s() < -0.5,
+            "damp={}",
+            ctrl.active_power_damping_rad_s()
+        );
+    }
+
+    #[test]
+    fn csa_zero_current_arms_demag_blanking_immediately() {
+        let cfg = BemfConfig {
+            blanking_fraction: 0.5,
+            min_blanking_us: 1_000,
+            filter_samples: 1,
+            bemf_timeout_us: 50_000,
+            initial_commutation_interval_us: 10_000,
+            i_zero_thresh_a: 0.2,
+            ..Default::default()
+        };
+        let mut det = BemfZeroCrossDetector::new(cfg);
+        det.reset(0, true, 0, 10_000);
+
+        // Sector 0 forward expects Falling: phase below common.
+        // Inside the 5 ms blanking window a fixed timer would stay silent.
+        let _ = det.update_sample_with_current(1_000, Some((1.0, 2.0)), Some(0.9));
+        assert_eq!(det.zc_count(), 0);
+
+        // Freewheel current collapsed -> armed immediately, ZC accepted.
+        let _ = det.update_sample_with_current(1_000, Some((1.0, 2.0)), Some(0.05));
+        assert_eq!(det.zc_count(), 1);
+    }
+
+    #[test]
+    fn trapezoid_120_closed_loop_current_limit_folds_back_uq() {
+        let cfg = SensorlessConfig {
+            align_time_us: 1_000,
+            start_current_if: 1.0,
+            current_kp: 0.0,
+            current_ki: 0.0,
+            phase_resistance: 0.55,
+            voltage_limit: 3.0,
+            min_elec_velocity_rad_s: 20.0,
+            changeover_elec_velocity_rad_s: 120.0,
+            reentry_elec_velocity_rad_s: 80.0,
+            ramp_accel_elec_rad_s2: 2_000.0,
+            handover_blend_us: 0,
+            trap_current_limit_a: 1.0,
+            trap_current_kp: 0.5,
+            hysteresis_reentry_enabled: false,
+            ..Default::default()
+        };
+        let mut ctrl = SensorlessController::new(cfg);
+        let mut t = 0u64;
+        let mut entered = None;
+        for _ in 0..2_000 {
+            t += 100;
+            let out = ctrl.step(t, 200.0, Some(0.5), 2.5, 2.0);
+            if out.state == SensorlessState::BemfClosedLoop {
+                entered = Some(out.uq);
+                break;
+            }
+        }
+        let at_handover = entered.expect("never reached BemfClosedLoop");
+        assert!(at_handover > 0.0);
+
+        // 5 A through a 1 A limit must fold the 6-step duty back sharply.
+        let mut last = at_handover;
+        for _ in 0..40 {
+            t += 100;
+            last = ctrl
+                .step_with_measurement(t, 200.0, sample_vbus(12.0, 5.0))
+                .uq;
+        }
+        assert!(last < 0.2 * at_handover, "uq {} -> {}", at_handover, last);
     }
 }
