@@ -23,8 +23,14 @@ pub mod actuator;
 pub mod assembly;
 pub mod calibration;
 pub mod sensor;
+pub mod servo_state;
 pub mod trajectory;
 pub mod transmission;
+
+pub use servo_state::{
+    build_dynamic_transmission, DcRunnerState, DynamicTransmissionSpec, SharedServoDefaults,
+    SharedServoState,
+};
 
 pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorControl};
 #[cfg(feature = "kinematics-2dof")]

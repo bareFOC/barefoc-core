@@ -36,3 +36,5 @@ pub mod magnetic_i2c;
 pub mod magnetic_pwm;
 pub mod magnetic_spi;
 pub mod proxy;
+
+pub use magnetic_spi::SharedSpiDevice;

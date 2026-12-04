@@ -1211,6 +1211,306 @@ pub fn drive_alpha_beta_voltage<D: BLDCDriver>(driver: &mut D, u_alpha: f32, u_b
     );
 }
 
+/// Selectable universal sensorless operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorlessMode {
+    /// Option A: Sine slow-start -> `Trapezoid_120` BEMF zero-crossing.
+    Bemf6Step,
+    /// Option B1: Open-loop `I/f` ramp -> Active-Flux Ortega sinusoidal FOC.
+    OrtegaFluxFoc,
+    /// Option B2: `V0`-synced `HFI_45` + `FI` bias + polarity lock -> Ortega handover.
+    HybridHfiFoc,
+}
+
+/// Runner-agnostic sensorless commutation state machine shared across all BLDC topologies.
+#[derive(Debug, Clone)]
+pub struct UniversalSensorless {
+    /// Option A BEMF + sine slow-start controller.
+    pub bemf_ctrl: SensorlessController,
+    /// Option B1 Active-Flux Ortega observer.
+    pub ortega: crate::motor::ActiveFluxOrtegaObserver,
+    /// Option B2 Hybrid HFI + Ortega observer.
+    pub hfi: crate::motor::HybridHfiObserver,
+    /// Open-loop electrical angle during `I/f` startup (radians).
+    pub ol_angle: f32,
+    /// Open-loop electrical angular velocity during `I/f` startup (rad/s).
+    pub ol_vel: f32,
+    /// Remaining alignment ticks before ramp starts.
+    pub align_ticks: u32,
+    /// Hold $d$-axis current during `I/f` startup (Amps).
+    pub id_if_amps: f32,
+    /// Torque $q$-axis current during `I/f` startup (Amps).
+    pub iq_if_amps: f32,
+    /// Electrical acceleration ramp rate (rad/s^2).
+    pub ramp_accel_elec_rad_s2: f32,
+    /// $d$-axis current loop integrator state.
+    pub id_integ: f32,
+    /// $q$-axis current loop integrator state.
+    pub iq_integ: f32,
+    /// Closed-loop velocity PI integrator state.
+    pub vel_integ: f32,
+    /// `true` once Ortega observer lock has been acquired.
+    pub locked: bool,
+    /// Last commanded $d$-axis voltage (Volts).
+    pub last_ud: f32,
+    /// Last commanded $q$-axis voltage (Volts).
+    pub last_uq: f32,
+    /// Last measured $d$-axis current (Amps).
+    pub last_id: f32,
+    /// Last measured $q$-axis current (Amps).
+    pub last_iq: f32,
+    u_ab_applied: (f32, f32),
+}
+
+impl UniversalSensorless {
+    /// Creates a new [`UniversalSensorless`] with Option A, B1, and B2 configs.
+    pub fn new(
+        bemf_cfg: SensorlessConfig,
+        ortega_cfg: crate::motor::OrtegaConfig,
+        hfi_cfg: crate::motor::HfiConfig,
+    ) -> Self {
+        Self {
+            bemf_ctrl: SensorlessController::new(bemf_cfg),
+            ortega: crate::motor::ActiveFluxOrtegaObserver::new(ortega_cfg),
+            hfi: crate::motor::HybridHfiObserver::new(hfi_cfg),
+            ol_angle: 0.0,
+            ol_vel: 0.0,
+            align_ticks: 0,
+            id_if_amps: 0.8,
+            iq_if_amps: 1.2,
+            ramp_accel_elec_rad_s2: 8.0,
+            id_integ: 0.0,
+            iq_integ: 0.0,
+            vel_integ: 0.0,
+            locked: false,
+            last_ud: 0.0,
+            last_uq: 0.0,
+            last_id: 0.0,
+            last_iq: 0.0,
+            u_ab_applied: (0.0, 0.0),
+        }
+    }
+
+    /// Resets all sensorless observers and open-loop ramp state.
+    pub fn reset(&mut self) {
+        use crate::motor::RotorEstimator as _;
+        self.ortega.reset(0.0, 0.0);
+        self.hfi.reset(0.0, 0.0);
+        self.ol_angle = 0.0;
+        self.ol_vel = 0.0;
+        self.align_ticks = 6000;
+        self.id_integ = 0.0;
+        self.iq_integ = 0.0;
+        self.vel_integ = 0.0;
+        self.locked = false;
+        self.last_ud = 0.0;
+        self.last_uq = 0.0;
+        self.last_id = 0.0;
+        self.last_iq = 0.0;
+        self.u_ab_applied = (0.0, 0.0);
+    }
+
+    /// Executes one Option A (`Bemf6Step`) tick on any [`BLDCDriver`].
+    pub fn step_bemf<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        now_us: u64,
+        target_elec_vel: f32,
+        measured_iq_amps: Option<f32>,
+        sample: Option<(f32, f32)>,
+    ) -> SensorlessOutput {
+        let out = self
+            .bemf_ctrl
+            .step_with_sample(now_us, target_elec_vel, measured_iq_amps, sample);
+        drive_sensorless_output(driver, &out);
+        out
+    }
+
+    /// Executes one Option B1 (`OrtegaFluxFoc`) tick on any [`BLDCDriver`],
+    /// ramping open-loop until `lock_confidence > 0.5` before closing on Ortega.
+    pub fn step_ortega<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        target_elec_vel: f32,
+        uq_volts: f32,
+        i_ab: (f32, f32),
+        v_bus: f32,
+        dt_s: f32,
+    ) -> crate::motor::EstimatorOutput {
+        use crate::motor::RotorEstimator as _;
+        let accel = 200.0 * dt_s;
+        let dv = (target_elec_vel - self.ol_vel).clamp(-accel, accel);
+        self.ol_vel += dv;
+        self.ol_angle = normalize_angle(self.ol_angle + self.ol_vel * dt_s);
+
+        let (sa, ca) = sincos(self.ol_angle);
+        let u_ab = (-sa * uq_volts, ca * uq_volts);
+        let est = self.ortega.update(u_ab, i_ab, v_bus, dt_s);
+        let ea = if est.lock_confidence > 0.5 {
+            est.electrical_angle
+        } else {
+            self.ol_angle
+        };
+        let (se, ce) = sincos(ea);
+        drive_alpha_beta_voltage(driver, -se * uq_volts, ce * uq_volts);
+        est
+    }
+
+    /// Executes one Option B1 (`OrtegaFluxFoc`) tick with `id` holding current +
+    /// current-regulated `I/f` startup, transitioning bumplessly into Ortega closed-loop.
+    pub fn step_ortega_if<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        target_elec_vel: f32,
+        v_phase_max: f32,
+        i_ab: (f32, f32),
+        v_bus: f32,
+        dt_s: f32,
+    ) -> crate::motor::EstimatorOutput {
+        use crate::motor::RotorEstimator as _;
+        if self.align_ticks > 0 {
+            self.align_ticks -= 1;
+            self.ol_vel = 0.0;
+        } else {
+            let accel = self.ramp_accel_elec_rad_s2 * dt_s;
+            let dv = (target_elec_vel - self.ol_vel).clamp(-accel, accel);
+            self.ol_vel += dv;
+            self.ol_angle = normalize_angle(self.ol_angle + self.ol_vel * dt_s);
+        }
+
+        let est = self.ortega.update(self.u_ab_applied, i_ab, v_bus, dt_s);
+
+        if self.align_ticks == 0 {
+            if !self.locked
+                && libm::fabsf(self.ol_vel) >= self.ortega.config().min_lock_elec_vel_rad_s
+                && est.lock_confidence > 0.55
+            {
+                self.locked = true;
+            } else if self.locked && est.lock_confidence < 0.15 {
+                self.locked = false;
+                self.iq_integ = self.vel_integ;
+            }
+        } else {
+            self.locked = false;
+        }
+
+        let (ea, ud_cmd, uq_cmd) = if self.locked {
+            let vel_err = self.ol_vel - est.electrical_velocity;
+            self.vel_integ =
+                (self.vel_integ + 0.03 * vel_err * dt_s).clamp(-v_phase_max, v_phase_max);
+            let uq = (0.003 * vel_err + self.vel_integ).clamp(-v_phase_max, v_phase_max);
+            self.ol_angle = est.electrical_angle;
+            let (se, ce) = sincos(est.electrical_angle);
+            self.last_id = ce * i_ab.0 + se * i_ab.1;
+            self.last_iq = -se * i_ab.0 + ce * i_ab.1;
+            (est.electrical_angle, 0.0, uq)
+        } else {
+            let (se_ol, ce_ol) = sincos(self.ol_angle);
+            let id_meas = ce_ol * i_ab.0 + se_ol * i_ab.1;
+            let iq_meas = -se_ol * i_ab.0 + ce_ol * i_ab.1;
+            self.last_id = id_meas;
+            self.last_iq = iq_meas;
+
+            let id_target = self.id_if_amps;
+            let iq_target = if self.align_ticks > 0 {
+                0.0
+            } else if target_elec_vel >= 0.0 {
+                self.iq_if_amps
+            } else {
+                -self.iq_if_amps
+            };
+
+            let id_err = id_target - id_meas;
+            let iq_err = iq_target - iq_meas;
+            self.id_integ =
+                (self.id_integ + 10.0 * id_err * dt_s).clamp(-v_phase_max, v_phase_max);
+            self.iq_integ =
+                (self.iq_integ + 10.0 * iq_err * dt_s).clamp(-v_phase_max, v_phase_max);
+            let ud = (0.05 * id_err + self.id_integ).clamp(-v_phase_max, v_phase_max);
+            let uq = (0.05 * iq_err + self.iq_integ).clamp(-v_phase_max, v_phase_max);
+            self.vel_integ = uq;
+            (self.ol_angle, ud, uq)
+        };
+
+        self.last_ud = ud_cmd;
+        self.last_uq = uq_cmd;
+        let (se, ce) = sincos(ea);
+        self.u_ab_applied = (ce * ud_cmd - se * uq_cmd, se * ud_cmd + ce * uq_cmd);
+        drive_alpha_beta_voltage(driver, self.u_ab_applied.0, self.u_ab_applied.1);
+        est
+    }
+
+    /// Executes one Option B2 (`HybridHfiFoc`) tick on any [`BLDCDriver`].
+    pub fn step_hfi<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        uq_volts: f32,
+        i_ab: (f32, f32),
+        v_bus: f32,
+        dt_s: f32,
+    ) -> crate::motor::EstimatorOutput {
+        use crate::motor::RotorEstimator as _;
+        let est = self.hfi.update((0.0, 0.0), i_ab, v_bus, dt_s);
+        let (se, ce) = sincos(est.electrical_angle);
+        let (ud_inj, uq_inj) = est.u_dq_injection;
+        let u_q = uq_volts + uq_inj;
+        let u_d = ud_inj;
+        let u_alpha = ce * u_d - se * u_q;
+        let u_beta = se * u_d + ce * u_q;
+        drive_alpha_beta_voltage(driver, u_alpha, u_beta);
+        est
+    }
+
+    /// Hardware-agnostic Option A tick reading directly from any [`BemfSampler`].
+    pub fn step_bemf_sampled<D: BLDCDriver, S: crate::traits::adc::BemfSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &mut S,
+        now_us: u64,
+        target_elec_vel: f32,
+        measured_iq_amps: Option<f32>,
+    ) -> SensorlessOutput {
+        sampler.set_floating_phase(self.bemf_ctrl.bemf().floating_phase());
+        let sample = sampler
+            .poll_bemf_sample()
+            .map(|s| (s.phase_v, s.common_v));
+        self.step_bemf(driver, now_us, target_elec_vel, measured_iq_amps, sample)
+    }
+
+    /// Hardware-agnostic Option B1 tick reading directly from any [`LowSideFocSampler`].
+    pub fn step_ortega_sampled<D: BLDCDriver, S: crate::traits::adc::LowSideFocSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &S,
+        target_elec_vel: f32,
+        uq_volts: f32,
+        fallback_vbus: f32,
+        dt_s: f32,
+    ) -> crate::motor::EstimatorOutput {
+        let (i_ab, v_bus) = match sampler.poll_foc_sample() {
+            Some(s) => (s.i_ab, s.v_bus),
+            None => ((0.0, 0.0), fallback_vbus),
+        };
+        self.step_ortega(driver, target_elec_vel, uq_volts, i_ab, v_bus, dt_s)
+    }
+
+    /// Hardware-agnostic Option B2 tick reading directly from any [`LowSideFocSampler`].
+    pub fn step_hfi_sampled<D: BLDCDriver, S: crate::traits::adc::LowSideFocSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &S,
+        uq_volts: f32,
+        fallback_vbus: f32,
+        dt_s: f32,
+    ) -> crate::motor::EstimatorOutput {
+        let (i_ab, v_bus) = match sampler.poll_foc_sample() {
+            Some(s) => (s.i_ab, s.v_bus),
+            None => ((0.0, 0.0), fallback_vbus),
+        };
+        self.step_hfi(driver, uq_volts, i_ab, v_bus, dt_s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

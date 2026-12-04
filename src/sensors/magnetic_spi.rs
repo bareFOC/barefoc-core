@@ -318,6 +318,65 @@ const fn calc_even_parity(mut value: u16) -> u16 {
     (count & 1) as u16
 }
 
+/// Shared SPI bus adapter: asserts one CS, runs the transaction, releases it.
+///
+/// Port of the shared-SPI arbitration used by SimpleFOC's
+/// `SPIWrapper` (`source/Arduino-FOC-drivers/src/encoders/SPIWrapper.cpp`).
+pub struct SharedSpiDevice<'a, BUS, CS> {
+    bus: &'a core::cell::RefCell<BUS>,
+    cs: CS,
+}
+
+impl<'a, BUS, CS> SharedSpiDevice<'a, BUS, CS>
+where
+    BUS: embedded_hal::spi::SpiBus,
+    CS: embedded_hal::digital::OutputPin,
+{
+    /// Creates a shared device handle for one chip-select line.
+    pub fn new(bus: &'a core::cell::RefCell<BUS>, mut cs: CS) -> Self {
+        let _ = cs.set_high();
+        Self { bus, cs }
+    }
+}
+
+impl<BUS, CS> embedded_hal::spi::ErrorType for SharedSpiDevice<'_, BUS, CS>
+where
+    BUS: embedded_hal::spi::SpiBus,
+    CS: embedded_hal::digital::OutputPin,
+{
+    type Error = BUS::Error;
+}
+
+impl<BUS, CS> embedded_hal::spi::SpiDevice for SharedSpiDevice<'_, BUS, CS>
+where
+    BUS: embedded_hal::spi::SpiBus,
+    CS: embedded_hal::digital::OutputPin,
+{
+    fn transaction(
+        &mut self,
+        operations: &mut [embedded_hal::spi::Operation<'_, u8>],
+    ) -> Result<(), Self::Error> {
+        let mut bus = self.bus.borrow_mut();
+        let _ = self.cs.set_low();
+        let result = (|| {
+            for op in operations {
+                match op {
+                    embedded_hal::spi::Operation::Read(buf) => bus.read(buf)?,
+                    embedded_hal::spi::Operation::Write(buf) => bus.write(buf)?,
+                    embedded_hal::spi::Operation::Transfer(r, w) => bus.transfer(r, w)?,
+                    embedded_hal::spi::Operation::TransferInPlace(buf) => {
+                        bus.transfer_in_place(buf)?
+                    }
+                    embedded_hal::spi::Operation::DelayNs(_) => {}
+                }
+            }
+            Ok(())
+        })();
+        let _ = self.cs.set_high();
+        result
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------

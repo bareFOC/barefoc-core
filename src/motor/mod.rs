@@ -43,5 +43,6 @@ pub use observer::{
 pub use sensorless::{
     drive_alpha_beta_voltage, drive_sensorless_output, sector_expected_edge, sector_floating_phase,
     BemfConfig, BemfEdge, BemfFault, BemfStepEvent, BemfZeroCrossDetector, FloatingPhase,
-    SensorlessConfig, SensorlessController, SensorlessOutput, SensorlessState, SineStartMode,
+    SensorlessConfig, SensorlessController, SensorlessMode, SensorlessOutput, SensorlessState,
+    SineStartMode, UniversalSensorless,
 };
