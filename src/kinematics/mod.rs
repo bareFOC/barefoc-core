@@ -32,7 +32,7 @@ pub use servo_state::{
     SharedServoState,
 };
 
-pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorControl};
+pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorChannel, MotorControl};
 #[cfg(feature = "kinematics-2dof")]
 pub use actuator::{Actuator2DOF, DualLoop2DOF, Joint2DOF};
 pub use assembly::{

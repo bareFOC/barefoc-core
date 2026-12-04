@@ -291,6 +291,22 @@ where
     /// Mirrors upstream `DCMotor::move(float target)`
     /// ([`DCMotor.cpp`](source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp) lines 82–122).
     pub fn move_motor(&mut self, target: f32) {
+        // The measured DC current is unipolar on current-mirror hardware; apply
+        // the previous drive direction (or the new target outside the ±0.01 V
+        // deadband) before the current loop samples the sensor.
+        let sign = if self.cfg.voltage.q < -0.01 {
+            -1.0
+        } else if self.cfg.voltage.q > 0.01 {
+            1.0
+        } else if target < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        if let Some(cs) = self.current_sense.as_mut() {
+            cs.set_sign(sign);
+        }
+
         let target = if crate::math::isset(target) {
             self.cfg.target = target;
             target
@@ -323,20 +339,18 @@ where
         }
 
         match controller {
-            MotionControlType::torque => {
-                match self.cfg.torque_controller {
-                    TorqueControlType::voltage => {
-                        self.voltage_sp = target;
-                    }
-                    TorqueControlType::dc_current | TorqueControlType::foc_current => {
-                        self.current_sp = target;
-                        self.voltage_sp = self.current_loop(self.current_sp);
-                    }
-                    _ => {
-                        self.voltage_sp = 0.0;
-                    }
+            MotionControlType::torque => match self.cfg.torque_controller {
+                TorqueControlType::voltage => {
+                    self.voltage_sp = target;
                 }
-            }
+                TorqueControlType::dc_current | TorqueControlType::foc_current => {
+                    self.current_sp = target;
+                    self.voltage_sp = self.current_loop(self.current_sp);
+                }
+                _ => {
+                    self.voltage_sp = 0.0;
+                }
+            },
             MotionControlType::angle | MotionControlType::velocity => {
                 let vel_sp = if controller == MotionControlType::angle {
                     self.cfg.shaft_angle_sp = target;
@@ -501,6 +515,10 @@ impl CurrentSense for DummyCurrentSense {
             c: 0.0,
         }
     }
+
+    fn set_sign(&mut self, _sign: f32) {
+        // No measurement to orient.
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -510,8 +528,8 @@ impl CurrentSense for DummyCurrentSense {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
     use crate::traits::driver::DCDriverParams;
+    use core::cell::Cell;
 
     struct TestClock {
         us: Cell<u32>,
@@ -519,9 +537,7 @@ mod tests {
 
     impl TestClock {
         fn new() -> Self {
-            Self {
-                us: Cell::new(0),
-            }
+            Self { us: Cell::new(0) }
         }
         fn set_us(&self, us: u32) {
             self.us.set(us);
@@ -626,18 +642,27 @@ mod tests {
     struct MockCurrentSense {
         base: crate::traits::current_sense::CurrentSenseBase,
         current_a: f32,
+        sign: f32,
     }
 
     impl MockCurrentSense {
         fn new(current_a: f32) -> Self {
             let mut base = crate::traits::current_sense::CurrentSenseBase::new();
             base.initialized = true;
-            Self { base, current_a }
+            Self {
+                base,
+                current_a,
+                sign: 1.0,
+            }
         }
     }
 
     impl CurrentSense for MockCurrentSense {
         type Error = core::convert::Infallible;
+
+        fn set_sign(&mut self, sign: f32) {
+            self.sign = if sign < 0.0 { -1.0 } else { 1.0 };
+        }
 
         fn base(&self) -> &crate::traits::current_sense::CurrentSenseBase {
             &self.base
@@ -716,8 +741,13 @@ mod tests {
     #[test]
     fn test_closed_loop_torque_current_mode() {
         let clock = TestClock::new();
-        let mut motor: DCMotor<'_, DummySensor<TestClock>, MockDCDriver, MockCurrentSense, TestClock> =
-            DCMotor::new(&clock);
+        let mut motor: DCMotor<
+            '_,
+            DummySensor<TestClock>,
+            MockDCDriver,
+            MockCurrentSense,
+            TestClock,
+        > = DCMotor::new(&clock);
         motor.link_driver(MockDCDriver::new());
         // Measured current = 1.0 A
         motor.link_current_sense(MockCurrentSense::new(1.0));
@@ -842,6 +872,64 @@ mod tests {
         assert_eq!(motor.driver().unwrap().last_voltage, 0.0);
     }
 
+    fn motor_with_sign_sense<'a>(
+        clock: &'a TestClock,
+    ) -> DCMotor<'a, DummySensor<TestClock>, MockDCDriver, MockCurrentSense, TestClock> {
+        let mut motor = DCMotor::new(clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.link_current_sense(MockCurrentSense::new(1.0));
+        motor.init();
+        motor.controller = MotionControlType::torque;
+        motor.torque_controller = TorqueControlType::voltage;
+        motor
+    }
+
+    #[test]
+    fn current_sign_follows_negative_target() {
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.move_motor(-3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, -1.0);
+    }
+
+    #[test]
+    fn current_sign_follows_positive_target() {
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.move_motor(3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, 1.0);
+    }
+
+    #[test]
+    fn current_sign_uses_previous_drive_outside_deadband() {
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.cfg.voltage.q = 0.02;
+        motor.move_motor(-3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, 1.0);
+
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.cfg.voltage.q = -0.02;
+        motor.move_motor(3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, -1.0);
+    }
+
+    #[test]
+    fn current_sign_falls_back_to_target_inside_deadband() {
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.cfg.voltage.q = 0.005;
+        motor.move_motor(-3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, -1.0);
+
+        let clock = TestClock::new();
+        let mut motor = motor_with_sign_sense(&clock);
+        motor.cfg.voltage.q = -0.005;
+        motor.move_motor(3.0);
+        assert_eq!(motor.current_sense_mut().unwrap().sign, 1.0);
+    }
+
     #[cfg(feature = "kinematics")]
     #[test]
     fn test_motor_control_trait_implementation() {
@@ -853,7 +941,10 @@ mod tests {
         motor.init();
         motor.velocity_limit = 15.0;
 
-        assert_eq!(<DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::velocity_limit(&motor), 15.0);
+        assert_eq!(
+            <DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::velocity_limit(&motor),
+            15.0
+        );
         <DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::loop_foc(&mut motor, &clock);
         <DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::move_motor(&mut motor, 5.0, &clock);
     }

@@ -126,6 +126,36 @@ impl SharedServoState {
             mag_norm: 0.0,
         }
     }
+
+    /// Copy host-writable fields from another state, leaving read-only telemetry
+    /// (measured currents, bus voltage, temperature, status, and magnetic flux)
+    /// owned by the runner.
+    pub fn copy_rw_from(&mut self, other: &Self) {
+        self.target = other.target;
+        self.enabled = other.enabled;
+        self.controller_mode = other.controller_mode;
+        self.p_angle = other.p_angle;
+        self.pid_vel_p = other.pid_vel_p;
+        self.pid_vel_i = other.pid_vel_i;
+        self.pid_vel_d = other.pid_vel_d;
+        self.voltage_limit = other.voltage_limit;
+        self.current_limit = other.current_limit;
+        self.velocity_limit = other.velocity_limit;
+        self.min_position_limit = other.min_position_limit;
+        self.max_position_limit = other.max_position_limit;
+        self.stall_timeout_ms = other.stall_timeout_ms;
+        self.calib_cmd = other.calib_cmd;
+        self.sensor_bus_freq_hz = other.sensor_bus_freq_hz;
+        self.sensor_range = other.sensor_range;
+        self.sensor_averaging = other.sensor_averaging;
+        self.sensor_crc_enable = other.sensor_crc_enable;
+        self.sensor_tempco = other.sensor_tempco;
+        self.sensor_read_mode = other.sensor_read_mode;
+        self.sensor_gain_channel = other.sensor_gain_channel;
+        self.sensor_gain = other.sensor_gain;
+        self.sensor_offset_1 = other.sensor_offset_1;
+        self.sensor_offset_2 = other.sensor_offset_2;
+    }
 }
 
 /// Hardware-agnostic descriptor used by [`build_dynamic_transmission`].
@@ -262,14 +292,92 @@ mod tests {
         let j = tx.forward(&[10.0]);
         assert!((j[0] - 1.0).abs() < 1e-4);
 
-        let runner = DcRunnerState::<2, 2, u32>::new_with_config(
-            defaults,
-            0x01,
-            [0, 1],
-            ["j0", "j1"],
-            0,
-        );
+        let runner =
+            DcRunnerState::<2, 2, u32>::new_with_config(defaults, 0x01, [0, 1], ["j0", "j1"], 0);
         assert_eq!(runner.coupling_mask, 0x01);
         assert_eq!(runner.joint_names, ["j0", "j1"]);
+    }
+
+    #[test]
+    fn copy_rw_from_preserves_read_only_telemetry() {
+        let mut destination = SharedServoState::new_with_defaults(SharedServoDefaults::default());
+        destination.current_angle = 1.25;
+        destination.current_velocity = -2.5;
+        destination.current_ma = 120.0;
+        destination.hardware_error_status = 0x42;
+        destination.bus_voltage = 24.0;
+        destination.temperature_c = 47.0;
+        destination.status = 3;
+        destination.sensor_fault_status = 7;
+        destination.mag_x = 1.0;
+        destination.mag_y = 2.0;
+        destination.mag_z = 3.0;
+        destination.mag_norm = 4.0;
+
+        let mut source = SharedServoState::new_with_defaults(SharedServoDefaults::default());
+        source.target = 9.0;
+        source.enabled = true;
+        source.controller_mode = 2;
+        source.p_angle = 11.0;
+        source.pid_vel_p = 12.0;
+        source.pid_vel_i = 13.0;
+        source.pid_vel_d = 14.0;
+        source.voltage_limit = 15.0;
+        source.current_limit = 16.0;
+        source.velocity_limit = 17.0;
+        source.min_position_limit = -1.0;
+        source.max_position_limit = 1.0;
+        source.stall_timeout_ms = 250;
+        source.calib_cmd = 5;
+        source.sensor_bus_freq_hz = 400_000;
+        source.sensor_range = 2;
+        source.sensor_averaging = 3;
+        source.sensor_crc_enable = 1;
+        source.sensor_tempco = 4;
+        source.sensor_read_mode = 5;
+        source.sensor_gain_channel = 6;
+        source.sensor_gain = 7;
+        source.sensor_offset_1 = -8;
+        source.sensor_offset_2 = 9;
+
+        destination.copy_rw_from(&source);
+
+        assert_eq!(destination.target, 9.0);
+        assert!(destination.enabled);
+        assert_eq!(destination.controller_mode, 2);
+        assert_eq!(destination.p_angle, 11.0);
+        assert_eq!(destination.pid_vel_p, 12.0);
+        assert_eq!(destination.pid_vel_i, 13.0);
+        assert_eq!(destination.pid_vel_d, 14.0);
+        assert_eq!(destination.voltage_limit, 15.0);
+        assert_eq!(destination.current_limit, 16.0);
+        assert_eq!(destination.velocity_limit, 17.0);
+        assert_eq!(destination.min_position_limit, -1.0);
+        assert_eq!(destination.max_position_limit, 1.0);
+        assert_eq!(destination.stall_timeout_ms, 250);
+        assert_eq!(destination.calib_cmd, 5);
+        assert_eq!(destination.sensor_bus_freq_hz, 400_000);
+        assert_eq!(destination.sensor_range, 2);
+        assert_eq!(destination.sensor_averaging, 3);
+        assert_eq!(destination.sensor_crc_enable, 1);
+        assert_eq!(destination.sensor_tempco, 4);
+        assert_eq!(destination.sensor_read_mode, 5);
+        assert_eq!(destination.sensor_gain_channel, 6);
+        assert_eq!(destination.sensor_gain, 7);
+        assert_eq!(destination.sensor_offset_1, -8);
+        assert_eq!(destination.sensor_offset_2, 9);
+
+        assert_eq!(destination.current_angle, 1.25);
+        assert_eq!(destination.current_velocity, -2.5);
+        assert_eq!(destination.current_ma, 120.0);
+        assert_eq!(destination.hardware_error_status, 0x42);
+        assert_eq!(destination.bus_voltage, 24.0);
+        assert_eq!(destination.temperature_c, 47.0);
+        assert_eq!(destination.status, 3);
+        assert_eq!(destination.sensor_fault_status, 7);
+        assert_eq!(destination.mag_x, 1.0);
+        assert_eq!(destination.mag_y, 2.0);
+        assert_eq!(destination.mag_z, 3.0);
+        assert_eq!(destination.mag_norm, 4.0);
     }
 }

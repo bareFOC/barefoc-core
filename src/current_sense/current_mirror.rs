@@ -196,15 +196,19 @@ where
         }
         1
     }
+
+    fn set_sign(&mut self, sign: f32) {
+        CurrentMirrorSense::set_sign(self, sign);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motor::enums::{MotionControlType, TorqueControlType};
-    use crate::motor::dc::DummySensor;
-    use crate::traits::driver::{DCDriver, DCDriverParams};
     use crate::motor::dc::DCMotor;
+    use crate::motor::dc::DummySensor;
+    use crate::motor::enums::{MotionControlType, TorqueControlType};
+    use crate::traits::driver::{DCDriver, DCDriverParams};
 
     struct MockAdcPin {
         pub count: u16,
@@ -366,8 +370,13 @@ mod tests {
     #[test]
     fn test_integration_with_dc_motor() {
         let clock = TestClock;
-        let mut motor: DCMotor<'_, DummySensor<TestClock>, MockDCDriver, CurrentMirrorSense<MockAdcPin, TestClock>, TestClock> =
-            DCMotor::new(&clock);
+        let mut motor: DCMotor<
+            '_,
+            DummySensor<TestClock>,
+            MockDCDriver,
+            CurrentMirrorSense<MockAdcPin, TestClock>,
+            TestClock,
+        > = DCMotor::new(&clock);
         motor.link_driver(MockDCDriver::new());
 
         let pin = MockAdcPin { count: 372 };
@@ -392,10 +401,15 @@ mod tests {
         let v = motor.driver().unwrap().last_voltage;
         assert!((v - 2.0014).abs() < 1e-2);
 
-        // Reverse target: set sensor sign to reverse (-1.0)
-        motor.current_sense_mut().unwrap().set_sign(-1.0);
-        // Target -2.0 A setpoint, measured -0.9993 A
-        // Error = -2.0 - (-0.9993) = -1.0007 A -> Voltage = 2.0 * error ≈ -2.0014 V
+        // Reverse target: DCMotor derives the sign from the previous drive
+        // direction, so the mirror stays positive for one tick while voltage
+        // slews negative.
+        motor.move_motor(-2.0);
+        let v_rev = motor.driver().unwrap().last_voltage;
+        assert!(v_rev < 0.0);
+
+        // On the next tick the previous voltage is negative, so the mirror
+        // measures -0.9993 A and the loop settles at ≈ -2.0014 V.
         motor.move_motor(-2.0);
         let v_rev = motor.driver().unwrap().last_voltage;
         assert!((v_rev - (-2.0014)).abs() < 1e-2);

@@ -161,8 +161,7 @@ impl CurrentSenseBase {
             skip_align: false,
             initialized: false,
             params: 0,
-            driver_type:
-                crate::traits::driver::DriverType::UnknownDriver,
+            driver_type: crate::traits::driver::DriverType::UnknownDriver,
             gain_a: 0.0,
             gain_b: 0.0,
             gain_c: 0.0,
@@ -255,11 +254,7 @@ pub trait CurrentSense {
     /// reference). Concrete impls override this to call one
     /// of the standalone helpers ([`align_bldc_driver`],
     /// [`align_stepper_driver`], [`align_hybrid_driver`]).
-    fn driver_align(
-        &mut self,
-        _voltage: f32,
-        _modulation_centered: bool,
-    ) -> i32 {
+    fn driver_align(&mut self, _voltage: f32, _modulation_centered: bool) -> i32 {
         // Match upstream early-outs. The actual alignment
         // logic is delegated to the concrete impl via an
         // override that calls the standalone helpers in
@@ -288,6 +283,16 @@ pub trait CurrentSense {
         // No-op, matching upstream `CurrentSense::disable()`.
     }
 
+    /// Set the current direction sign used to reconstruct bidirectional
+    /// currents from unipolar sense hardware (current mirrors, single-shunt).
+    ///
+    /// Positive or zero values request `+1.0`; negative values request
+    /// `-1.0`. The default implementation is a no-op for current-sense
+    /// hardware that is already bidirectional.
+    fn set_sign(&mut self, _sign: f32) {
+        // No-op for inherently bidirectional current sense.
+    }
+
     /// Read the DC-bus current magnitude.
     ///
     /// Ports [`CurrentSense::getDCCurrent`](source/Arduino-FOC/src/common/base_classes/CurrentSense.cpp)
@@ -308,7 +313,11 @@ pub trait CurrentSense {
         let sign = if angle_el != 0.0 {
             let s = libm::sinf(angle_el);
             let c = libm::cosf(angle_el);
-            if ab.beta * c - ab.alpha * s > 0.0 { 1.0 } else { -1.0 }
+            if ab.beta * c - ab.alpha * s > 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
         } else {
             1.0
         };
@@ -383,11 +392,7 @@ pub trait CurrentSense {
     /// Apply the Park transform to αβ-frame currents at
     /// the given electrical angle. See [`crate::math::park`]
     /// for the math.
-    fn get_dq_currents(
-        &self,
-        current: ABCurrent,
-        angle_el: f32,
-    ) -> DQCurrent {
+    fn get_dq_currents(&self, current: ABCurrent, angle_el: f32) -> DQCurrent {
         math::park(current, angle_el)
     }
 
@@ -581,9 +586,7 @@ pub(crate) mod mock {
         fn params(&self) -> &crate::traits::driver::FocDriverParams {
             &self.params
         }
-        fn params_mut(
-            &mut self,
-        ) -> &mut crate::traits::driver::FocDriverParams {
+        fn params_mut(&mut self) -> &mut crate::traits::driver::FocDriverParams {
             &mut self.params
         }
     }
@@ -648,7 +651,11 @@ mod tests {
     fn get_ab_currents_stepper_branch_passes_through() {
         let mut cs = MockCurrentSense::new();
         cs.base_mut().driver_type = DriverType::Stepper;
-        cs.set_phase(PhaseCurrent { a: 0.7, b: -0.4, c: 0.1 });
+        cs.set_phase(PhaseCurrent {
+            a: 0.7,
+            b: -0.4,
+            c: 0.1,
+        });
         let phase = cs.get_phase_currents();
         let ab = cs.get_ab_currents(phase);
         assert_eq!(ab.alpha, 0.7);
@@ -661,7 +668,10 @@ mod tests {
     #[test]
     fn get_dq_currents_matches_math_park() {
         let cs = MockCurrentSense::new();
-        let ab = ABCurrent { alpha: 0.3, beta: -0.7 };
+        let ab = ABCurrent {
+            alpha: 0.3,
+            beta: -0.7,
+        };
         let dq_via_trait = cs.get_dq_currents(ab, math::_PI_3);
         let dq_via_math = math::park(ab, math::_PI_3);
         assert!((dq_via_trait.d - dq_via_math.d).abs() < 1e-5);
@@ -675,7 +685,11 @@ mod tests {
     fn get_foc_currents_combines_clarke_and_park() {
         let mut cs = MockCurrentSense::new();
         cs.base_mut().driver_type = DriverType::BLDC;
-        cs.set_phase(PhaseCurrent { a: 1.0, b: 0.0, c: -1.0 });
+        cs.set_phase(PhaseCurrent {
+            a: 1.0,
+            b: 0.0,
+            c: -1.0,
+        });
         let dq = cs.get_foc_currents(0.0);
         // At angle 0, Park is the identity.
         // Clarke(a=1, b=0, c=-1) gives α=1, β=1/√3.
@@ -691,7 +705,11 @@ mod tests {
         let mut cs = MockCurrentSense::new();
         cs.base_mut().driver_type = DriverType::BLDC;
         // Magnitude of the αβ vector: |(1, 1/√3)| = sqrt(4/3)
-        cs.set_phase(PhaseCurrent { a: 1.0, b: 0.0, c: -1.0 });
+        cs.set_phase(PhaseCurrent {
+            a: 1.0,
+            b: 0.0,
+            c: -1.0,
+        });
         let i = cs.get_dc_current(0.0);
         let expected = math::sqrt(4.0 / 3.0);
         assert!((i - expected).abs() < 1e-3);
@@ -706,7 +724,11 @@ mod tests {
         // 10 successive identical readings → final value
         // must be exactly that reading.
         let mut cs = MockCurrentSense::new();
-        cs.set_phase(PhaseCurrent { a: 0.5, b: 0.3, c: 0.1 });
+        cs.set_phase(PhaseCurrent {
+            a: 0.5,
+            b: 0.3,
+            c: 0.1,
+        });
         let avg = cs.read_average_currents(10);
         assert!((avg.a - 0.5).abs() < 1e-5);
         assert!((avg.b - 0.3).abs() < 1e-5);

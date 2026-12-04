@@ -13,6 +13,7 @@
 pub mod actuator_1dof;
 #[cfg(feature = "kinematics-2dof")]
 pub mod actuator_2dof;
+pub mod channel;
 pub mod joint_1dof;
 #[cfg(feature = "kinematics-2dof")]
 pub mod joint_2dof;
@@ -21,6 +22,7 @@ pub mod motor;
 pub use actuator_1dof::Actuator1DOF;
 #[cfg(feature = "kinematics-2dof")]
 pub use actuator_2dof::Actuator2DOF;
+pub use channel::MotorChannel;
 pub use joint_1dof::Joint1DOF;
 #[cfg(feature = "kinematics-2dof")]
 pub use joint_2dof::Joint2DOF;

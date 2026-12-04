@@ -20,6 +20,7 @@
 #![allow(non_camel_case_types)]
 
 pub mod current_mirror;
+pub mod dc;
 pub mod generic;
 pub mod inline;
 pub mod lowside;
