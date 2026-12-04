@@ -93,6 +93,24 @@ impl<const K: usize> BoundaryLut2D<K> {
         r2 <= r_safe * r_safe
     }
 
+    /// Returns `true` when the calibrated workspace lies strictly within `±π` of `center`,
+    /// guaranteeing a unique `2π` unwrap branch for every pose inside the workspace.
+    #[inline]
+    pub fn fits_within_pi(&self) -> bool {
+        if !self.enabled || K < 4 {
+            return false;
+        }
+        let max_r = crate::math::_PI - 0.1;
+        let mut i = 0usize;
+        while i < K {
+            if self.r_max[i] >= max_r {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Project `target` radially onto the safe workspace interior if out of bounds.
     ///
     /// Targets already inside the boundary are returned unmodified without calling `sqrtf`.

@@ -173,6 +173,21 @@ impl Unwrap2D {
         next
     }
 
+    /// Resolve a raw `[alpha, beta]` reading onto the unique `2π` branch closest to `center`.
+    ///
+    /// Statelessly computes `center[i] + wrap_pi(raw[i] - center[i])` and updates `prev`,
+    /// preventing single-tick glitches or boot poses across `±π` from latching a `±2π` offset.
+    #[inline]
+    pub fn update_anchored(&mut self, raw: [f32; 2], center: [f32; 2]) -> [f32; 2] {
+        let anchored = [
+            center[0] + wrap_pi(raw[0] - center[0]),
+            center[1] + wrap_pi(raw[1] - center[1]),
+        ];
+        self.initialized = true;
+        self.prev = anchored;
+        anchored
+    }
+
     /// Current unwrapped angles (or `[0.0, 0.0]` before first valid reading).
     #[inline]
     pub const fn current(&self) -> [f32; 2] {
@@ -1737,6 +1752,34 @@ mod tests {
 
         uw.reset();
         assert!(!uw.is_initialized());
+    }
+
+    #[test]
+    fn unwrap_2d_anchored_recovers_from_glitch_and_boot_across_pi() {
+        let mut uw = Unwrap2D::new();
+        let center = [2.536f32, -2.430f32]; // ~(+145.3 deg, -139.2 deg)
+
+        // Boot at beta = -3.30 rad (-189.1 deg), which atan2f reports as +2.9831853 rad
+        let b0 = uw.update_anchored([2.50, 2.9831853], center);
+        assert!((b0[0] - 2.50).abs() < 1e-5);
+        assert!((b0[1] - (-3.30)).abs() < 1e-4);
+
+        // Single-tick corrupt glitch (|raw - center| > pi, wraps to +2pi branch for that tick)
+        let glitch = uw.update_anchored([2.50 - 3.14, 2.9831853], center);
+        assert!((glitch[0] - (2.50 - 3.14 + _2PI)).abs() < 1e-4);
+
+        // Next valid sample immediately heals back to true branch without +2pi latch
+        let healed = uw.update_anchored([2.51, 2.9831853], center);
+        assert!((healed[0] - 2.51).abs() < 1e-5);
+        assert!((healed[1] - (-3.30)).abs() < 1e-4);
+
+        // Verify BoundaryLut2D::fits_within_pi
+        let lut_ok = BoundaryLut2D::new(center, [1.2; 16], 0.02);
+        assert!(lut_ok.fits_within_pi());
+        let lut_wide = BoundaryLut2D::new(center, [3.2; 16], 0.02);
+        assert!(!lut_wide.fits_within_pi());
+        let lut_off = BoundaryLut2D::<16>::disabled();
+        assert!(!lut_off.fits_within_pi());
     }
 
     #[test]
