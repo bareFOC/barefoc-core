@@ -22,7 +22,7 @@ pub mod storage;
 pub mod temperature;
 pub mod uid;
 
-pub use adc::AdcPin;
+pub use adc::{AdcPin, BemfSample, BemfSampler, LowSideFocSampleData, LowSideFocSampler};
 #[cfg(feature = "boot")]
 pub use bootloader::BootTargetProvider;
 pub use bootloader::BootloaderHandoff;
