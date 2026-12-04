@@ -36,7 +36,7 @@ pub use observer::{
     HfiStage, HybridHfiObserver, OrtegaConfig, RotorEstimator,
 };
 pub use sensorless::{
-    sector_expected_edge, sector_floating_phase, BemfConfig, BemfEdge, BemfFault, BemfStepEvent,
-    BemfZeroCrossDetector, FloatingPhase, SensorlessConfig, SensorlessController, SensorlessOutput,
-    SensorlessState, SineStartMode,
+    drive_alpha_beta_voltage, drive_sensorless_output, sector_expected_edge, sector_floating_phase,
+    BemfConfig, BemfEdge, BemfFault, BemfStepEvent, BemfZeroCrossDetector, FloatingPhase,
+    SensorlessConfig, SensorlessController, SensorlessOutput, SensorlessState, SineStartMode,
 };

@@ -7,8 +7,9 @@
 //! `electrical_angle == 0` into `FOCModulationType::Trapezoid_120`, and
 //! optional hysteresis re-entry on deceleration.
 
-use crate::math::{normalize_angle, _2PI, _PI_3};
+use crate::math::{normalize_angle, sincos, _2PI, _PI, _PI_3, _SQRT3_2};
 use crate::motor::enums::FOCModulationType;
+use crate::traits::driver::{BLDCDriver, PhaseState};
 
 /// Floating phase index in a 6-step `Trapezoid_120` commutation sector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,6 +823,80 @@ impl SensorlessController {
             }
         }
     }
+}
+
+/// Applies a [`SensorlessOutput`] command universally to any [`BLDCDriver`]
+/// (`SpaceVectorPWM` during `Align` / `SineSlowStart` / `Handover` or
+/// `Trapezoid_120` with `PhaseState::PHASE_OFF` on the floating phase).
+pub fn drive_sensorless_output<D: BLDCDriver>(driver: &mut D, out: &SensorlessOutput) {
+    if !out.phases_enabled {
+        driver.set_pwm(0.0, 0.0, 0.0);
+        driver.set_phase_state(
+            PhaseState::PHASE_OFF,
+            PhaseState::PHASE_OFF,
+            PhaseState::PHASE_OFF,
+        );
+        return;
+    }
+
+    if out.modulation == FOCModulationType::Trapezoid_120 {
+        const TRAP_120: [[i8; 3]; 6] = [
+            [0, 1, -1],
+            [-1, 1, 0],
+            [-1, 0, 1],
+            [0, -1, 1],
+            [1, -1, 0],
+            [1, 0, -1],
+        ];
+        let sec = (out.sector % 6) as usize;
+        let row = TRAP_120[sec];
+        let center = driver.params().voltage_limit * 0.5;
+        let sa = if row[0] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        let sb = if row[1] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        let sc = if row[2] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        driver.set_phase_state(sa, sb, sc);
+        let ua = if row[0] == 0 { center } else { row[0] as f32 * out.uq + center };
+        let ub = if row[1] == 0 { center } else { row[1] as f32 * out.uq + center };
+        let uc = if row[2] == 0 { center } else { row[2] as f32 * out.uq + center };
+        driver.set_pwm(ua, ub, uc);
+    } else {
+        driver.set_phase_state(
+            PhaseState::PHASE_ON,
+            PhaseState::PHASE_ON,
+            PhaseState::PHASE_ON,
+        );
+        let (ang, mag) = if out.ud != 0.0 {
+            (normalize_angle(out.electrical_angle - _PI * 0.5), out.ud)
+        } else if out.uq >= 0.0 {
+            (out.electrical_angle, out.uq)
+        } else {
+            (normalize_angle(out.electrical_angle + _PI), -out.uq)
+        };
+        let (sa, ca) = sincos(ang);
+        let ualpha = -sa * mag;
+        let ubeta = ca * mag;
+        let center = driver.params().voltage_limit * 0.5;
+        driver.set_pwm(
+            ualpha + center,
+            -0.5 * ualpha + _SQRT3_2 * ubeta + center,
+            -0.5 * ualpha - _SQRT3_2 * ubeta + center,
+        );
+    }
+}
+
+/// Applies a stationary `(u_alpha, u_beta)` voltage vector universally to any [`BLDCDriver`].
+pub fn drive_alpha_beta_voltage<D: BLDCDriver>(driver: &mut D, u_alpha: f32, u_beta: f32) {
+    driver.set_phase_state(
+        PhaseState::PHASE_ON,
+        PhaseState::PHASE_ON,
+        PhaseState::PHASE_ON,
+    );
+    let center = driver.params().voltage_limit * 0.5;
+    driver.set_pwm(
+        u_alpha + center,
+        -0.5 * u_alpha + _SQRT3_2 * u_beta + center,
+        -0.5 * u_alpha - _SQRT3_2 * u_beta + center,
+    );
 }
 
 #[cfg(test)]
