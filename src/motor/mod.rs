@@ -22,11 +22,19 @@ pub mod calibration;
 pub mod dc;
 pub mod enums;
 pub mod hybrid_stepper;
+pub mod observer;
 pub mod sensorless;
 pub mod stepper;
 
-pub use calibration::{CalibrationError, CalibrationStateMachine, CalibrationStep};
+pub use calibration::{
+    evaluate_saliency_gate, CalibrationError, CalibrationStateMachine, CalibrationStep,
+    MotorCharacterization, RecommendedSensorlessMode, SaliencyGateResult,
+};
 pub use enums::MotorStatus;
+pub use observer::{
+    ActiveFluxOrtegaObserver, BemfZeroCrossEstimator, EstimatorOutput, HfiConfig, HfiMode,
+    HfiStage, HybridHfiObserver, OrtegaConfig, RotorEstimator,
+};
 pub use sensorless::{
     sector_expected_edge, sector_floating_phase, BemfConfig, BemfEdge, BemfFault, BemfStepEvent,
     BemfZeroCrossDetector, FloatingPhase, SensorlessConfig, SensorlessController, SensorlessOutput,
