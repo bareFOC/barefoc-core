@@ -242,7 +242,16 @@ impl BemfZeroCrossDetector {
     }
 
     /// Updates the detector with a new floating-phase and `COMMON` voltage sample.
+    #[inline]
     pub fn update(&mut self, now_us: u64, phase_voltage: f32, common_voltage: f32) -> BemfStepEvent {
+        self.update_sample(now_us, Some((phase_voltage, common_voltage)))
+    }
+
+    /// Updates the detector with an optional `(phase_voltage, common_voltage)` sample.
+    ///
+    /// When `sample` is `None` (no new ADC conversion yet), pending scheduled commutations
+    /// and BEMF timeouts are still evaluated without disturbing zero-cross filtering.
+    pub fn update_sample(&mut self, now_us: u64, sample: Option<(f32, f32)>) -> BemfStepEvent {
         if self.faulted {
             return BemfStepEvent::Fault(BemfFault::StuckOrDesync);
         }
@@ -271,6 +280,10 @@ impl BemfZeroCrossDetector {
                 retries: self.blind_retry_count,
             };
         }
+
+        let Some((phase_voltage, common_voltage)) = sample else {
+            return BemfStepEvent::None;
+        };
 
         let frac_blanking = self.commutation_interval_us * self.config.blanking_fraction.clamp(0.0, 0.8);
         let blanking_us = if frac_blanking > self.config.min_blanking_us as f32 {
@@ -394,6 +407,8 @@ pub struct SensorlessConfig {
     pub hysteresis_reentry_enabled: bool,
     /// Electrical angular velocity threshold (rad/s) below which BEMF re-enters sine mode.
     pub reentry_elec_velocity_rad_s: f32,
+    /// Automatically drop back to `SineSlowStart` on desync/stall instead of latching a fault (AM32-style).
+    pub auto_recover_on_desync: bool,
     /// Electrical acceleration ramp rate (rad/s^2) in `SineSlowStart`.
     pub ramp_accel_elec_rad_s2: f32,
     /// BEMF zero-crossing detector configuration.
@@ -416,6 +431,7 @@ impl Default for SensorlessConfig {
             changeover_elec_velocity_rad_s: 250.0,
             hysteresis_reentry_enabled: true,
             reentry_elec_velocity_rad_s: 180.0,
+            auto_recover_on_desync: true,
             ramp_accel_elec_rad_s2: 400.0,
             bemf: BemfConfig::default(),
         }
@@ -509,6 +525,7 @@ impl SensorlessController {
     /// - `measured_iq_amps`: optional measured q-axis current for `SineStartMode::CurrentIf`.
     /// - `phase_voltage`: sampled floating-phase voltage (Volts).
     /// - `common_voltage`: sampled virtual neutral `COMMON` voltage (Volts).
+    #[inline]
     pub fn step(
         &mut self,
         now_us: u64,
@@ -516,6 +533,25 @@ impl SensorlessController {
         measured_iq_amps: Option<f32>,
         phase_voltage: f32,
         common_voltage: f32,
+    ) -> SensorlessOutput {
+        self.step_with_sample(
+            now_us,
+            target_elec_velocity_rad_s,
+            measured_iq_amps,
+            Some((phase_voltage, common_voltage)),
+        )
+    }
+
+    /// Advances the sensorless controller by one tick with an optional BEMF ADC sample.
+    ///
+    /// Passing `None` for `bemf_sample` avoids feeding stale/zero voltages into the
+    /// zero-crossing filter between ADC conversions while still servicing timers.
+    pub fn step_with_sample(
+        &mut self,
+        now_us: u64,
+        target_elec_velocity_rad_s: f32,
+        measured_iq_amps: Option<f32>,
+        bemf_sample: Option<(f32, f32)>,
     ) -> SensorlessOutput {
         let dt_s = match self.last_step_us {
             Some(prev) => ((now_us.saturating_sub(prev)) as f32 * 1e-6).clamp(0.0, 0.05),
@@ -664,12 +700,17 @@ impl SensorlessController {
                 }
             }
             SensorlessState::BemfClosedLoop => {
+                let est_vel = self.bemf.estimated_electrical_velocity();
+                let target_below_reentry = libm::fabsf(target_elec_velocity_rad_s)
+                    < self.config.reentry_elec_velocity_rad_s;
+                let rotor_slowed_below_reentry = self.bemf.blind_retry_count > 0
+                    && libm::fabsf(est_vel) < self.config.reentry_elec_velocity_rad_s;
+
                 if self.config.hysteresis_reentry_enabled
-                    && libm::fabsf(target_elec_velocity_rad_s)
-                        < self.config.reentry_elec_velocity_rad_s
+                    && (target_below_reentry || rotor_slowed_below_reentry)
                 {
                     self.elec_angle = self.bemf.sector_electrical_angle();
-                    self.elec_vel = self.bemf.estimated_electrical_velocity();
+                    self.elec_vel = est_vel;
                     self.state = SensorlessState::SineSlowStart;
                     self.state_enter_us = now_us;
                     let uq = self.compute_sine_uq(measured_iq_amps, dt_s);
@@ -685,8 +726,28 @@ impl SensorlessController {
                     };
                 }
 
-                let event = self.bemf.update(now_us, phase_voltage, common_voltage);
+                let event = self.bemf.update_sample(now_us, bemf_sample);
                 if let BemfStepEvent::Fault(fault) = event {
+                    if self.config.auto_recover_on_desync
+                        && libm::fabsf(target_elec_velocity_rad_s) > 0.1
+                    {
+                        let dir = if target_elec_velocity_rad_s >= 0.0 { 1.0 } else { -1.0 };
+                        self.elec_angle = self.bemf.sector_electrical_angle();
+                        self.elec_vel = dir * self.config.min_elec_velocity_rad_s;
+                        self.state = SensorlessState::SineSlowStart;
+                        self.state_enter_us = now_us;
+                        let uq = self.compute_sine_uq(measured_iq_amps, dt_s);
+                        return SensorlessOutput {
+                            state: self.state,
+                            modulation: FOCModulationType::SpaceVectorPWM,
+                            phases_enabled: true,
+                            electrical_angle: self.elec_angle,
+                            uq,
+                            ud: 0.0,
+                            sector: self.bemf.sector(),
+                            estimated_elec_velocity_rad_s: self.elec_vel,
+                        };
+                    }
                     self.state = SensorlessState::Fault(fault);
                     return SensorlessOutput {
                         state: self.state,
