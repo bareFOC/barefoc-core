@@ -25,6 +25,18 @@ pub trait BootTargetProvider {
     fn is_bareboot_present(&self) -> bool {
         self.boot_target().is_present()
     }
+
+    /// Record the active communication bus metadata for the BareBoot handoff.
+    ///
+    /// `bus_type` follows the `SoftResetMailbox` encoding (0 = unspecified,
+    /// 1 = I2C, 2 = I3C, 3 = CAN, 4 = UART); `node_id` is the dynamic address
+    /// assigned by the host. The default is a no-op so platforms without a
+    /// dynamic-address bus need not override it.
+    ///
+    /// Contract source: `barefoc-hal/barefoc-stm32/src/bootloader.rs`
+    /// (`set_active_dynamic_node_id`, `set_active_bus_type`) and
+    /// `reports/hal_portability_audit.md` §2.2 / §3.4.
+    fn set_active_bus(&mut self, _bus_type: u8, _node_id: u8) {}
 }
 
 /// Disarms motor PWM bridges into high-impedance Coast mode and initiates
@@ -40,5 +52,18 @@ pub trait BootTargetProvider {
 pub trait BootloaderHandoff {
     /// Perform safety disarm and enter the bootloader. Never returns.
     fn enter_bootloader(&mut self) -> !;
+
+    /// Record the active communication bus metadata before resetting into
+    /// BareBoot, so the bootloader can answer host queries on the same bus.
+    ///
+    /// `bus_type` follows the `SoftResetMailbox` encoding (0 = unspecified,
+    /// 1 = I2C, 2 = I3C, 3 = CAN, 4 = UART); `node_id` is the dynamic address
+    /// assigned by the host. The default is a no-op so existing implementations
+    /// remain source-compatible; HALs with dynamic-address buses override it.
+    ///
+    /// Contract source: `barefoc-hal/barefoc-stm32/src/bootloader.rs`
+    /// (`set_active_dynamic_node_id`, `set_active_bus_type`) and
+    /// `reports/hal_portability_audit.md` §2.2 / §3.4.
+    fn set_active_bus(&mut self, _bus_type: u8, _node_id: u8) {}
 }
 

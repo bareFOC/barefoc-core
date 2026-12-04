@@ -17,23 +17,30 @@ pub mod adc;
 pub mod bootloader;
 pub mod current_sense;
 pub mod driver;
+pub mod platform;
 pub mod sensor;
 pub mod storage;
 pub mod temperature;
 pub mod uid;
+pub mod watchdog;
 
-pub use adc::{AdcPin, BemfSample, BemfSampler, LowSideFocSampleData, LowSideFocSampler};
+pub use adc::{
+    AdcPin, BemfSample, BemfSampler, CsaGainControl, CsaGainError, LowSideFocSampleData,
+    LowSideFocSampler,
+};
 #[cfg(feature = "boot")]
 pub use bootloader::BootTargetProvider;
 pub use bootloader::BootloaderHandoff;
 pub use current_sense::{CurrentSense, CurrentSenseBase};
 pub use driver::{DCDriver, DCDriverParams, DriverType, FOCDriver, FocDriverParams, NoPin, PhaseState};
+pub use platform::FocPlatform;
 pub use sensor::{
     BusConfigError, Direction, Sensor, SensorBase, SensorBusControl, SensorConfig,
     SensorConfigError, SensorRuntimeConfig, SensorStatus,
 };
-pub use storage::ConfigStorage;
+pub use storage::{BlobStorage, ConfigStorage};
 pub use temperature::TemperatureSensor;
 pub use uid::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
+pub use watchdog::{NoopWatchdog, Watchdog};
 pub use crate::common::time::Clock;
 

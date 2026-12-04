@@ -51,8 +51,9 @@ pub mod boot;
 // BareBoot application-side entry abstraction (optional `boot` feature).
 #[cfg(feature = "boot")]
 pub use traits::{BootTargetProvider, BootloaderHandoff};
-pub use traits::ConfigStorage;
+pub use traits::{BlobStorage, ConfigStorage};
 pub use traits::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
+pub use traits::{CsaGainControl, CsaGainError, FocPlatform, NoopWatchdog, Watchdog};
 
 pub mod sensors;
 pub use sensors::discovery::{
