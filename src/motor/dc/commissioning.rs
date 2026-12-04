@@ -1,0 +1,549 @@
+//! # motor::dc::commissioning — portable DC commissioning and supervision helpers
+//!
+//! Upstream reference:
+//! `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.h` / `DCMotor.cpp` together
+//! with the BareFOC DC runner calibration/safety flow. The helpers here keep
+//! probe-mode setup/restore, 2-DOF calibration-result application, and the
+//! per-axis supervisory limit policy host-testable and free of HAL types.
+
+use crate::common::time::Clock;
+use crate::motor::dc::DCMotor;
+use crate::motor::enums::TorqueControlType;
+use crate::safety::{SafetyInput, SafetySupervisor};
+use crate::traits::current_sense::CurrentSense;
+use crate::traits::driver::DCDriver;
+use crate::traits::sensor::Sensor;
+
+#[cfg(feature = "kinematics-2dof")]
+use crate::kinematics::{BoundaryLut2D, Calib2DResult, DcRunnerState, KinematicsConfig};
+
+/// Current- and voltage-mode ceilings applied while a commissioning probe or
+/// calibration sweep is active.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.h`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcProbeLimits {
+    /// Maximum probe magnitude in the active torque-control unit.
+    pub probe_limit: f32,
+    /// Absolute probe voltage ceiling (V).
+    pub max_voltage_v: f32,
+    /// Absolute probe current ceiling (A).
+    pub max_current_a: f32,
+}
+
+impl Default for DcProbeLimits {
+    fn default() -> Self {
+        Self {
+            probe_limit: 0.5,
+            max_voltage_v: 4.8,
+            max_current_a: 0.5,
+        }
+    }
+}
+
+impl DcProbeLimits {
+    /// Build probe ceilings from the board safety envelope.
+    pub const fn new(probe_limit: f32, max_voltage_v: f32, max_current_a: f32) -> Self {
+        Self {
+            probe_limit,
+            max_voltage_v,
+            max_current_a,
+        }
+    }
+}
+
+/// Motor mode captured before a calibration probe takes over the controller.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.h`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcCalibSavedMode {
+    /// Torque controller active before the probe started.
+    pub torque_controller: TorqueControlType,
+    /// Shared `controller_mode` reported before the probe started.
+    pub controller_mode: u8,
+}
+
+/// Switch a DC motor into calibration probe mode.
+///
+/// Current-sense boards use the DC-current torque controller with a fast
+/// current PID and the probe voltage ceiling; voltage-only boards drive the
+/// probe limit directly as a voltage. Returns the mode to restore afterwards.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+pub fn enter_calibration_probe<'clk, S, D, CS, C>(
+    motor: &mut DCMotor<'clk, S, D, CS, C>,
+    controller_mode: u8,
+    has_current_sense: bool,
+    limits: DcProbeLimits,
+) -> DcCalibSavedMode
+where
+    S: Sensor<C>,
+    D: DCDriver,
+    CS: CurrentSense,
+    C: Clock,
+{
+    let saved = DcCalibSavedMode {
+        torque_controller: motor.torque_controller,
+        controller_mode,
+    };
+    let probe_limit = limits.probe_limit.max(0.0);
+    if has_current_sense {
+        motor.torque_controller = TorqueControlType::dc_current;
+        motor.PID_current_q.set_p(12.0);
+        motor.PID_current_q.set_i(150.0);
+        motor.PID_current_q.reset();
+        motor.PID_current_q.set_limit(limits.max_voltage_v.max(0.0));
+        motor.current_limit = probe_limit;
+    } else {
+        motor.torque_controller = TorqueControlType::voltage;
+        motor.voltage_limit = probe_limit;
+    }
+    saved
+}
+
+/// Restore the motor mode captured by [`enter_calibration_probe`].
+///
+/// Disables the bridge, reinstates the saved torque controller, and applies
+/// the normal (non-probe) current limit. Returns the saved shared
+/// `controller_mode` so the caller can republish it.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+pub fn restore_calibration_probe<'clk, S, D, CS, C>(
+    motor: &mut DCMotor<'clk, S, D, CS, C>,
+    saved: DcCalibSavedMode,
+    normal_current_limit: f32,
+) -> u8
+where
+    S: Sensor<C>,
+    D: DCDriver,
+    CS: CurrentSense,
+    C: Clock,
+{
+    motor.disable();
+    motor.torque_controller = saved.torque_controller;
+    motor.current_limit = normal_current_limit;
+    saved.controller_mode
+}
+
+/// Per-axis input to [`step_supervisor`].
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.h`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcSupervisorState {
+    /// Configured continuous current limit (A).
+    pub current_limit: f32,
+    /// Calibration probe limit while a sweep is active, otherwise `None`.
+    pub probe_limit: Option<f32>,
+    /// Whether the axis has a current sensor (DC-current probe mode).
+    pub has_current_sense: bool,
+    /// Absolute calibration voltage ceiling (V).
+    pub calib_max_voltage_v: f32,
+    /// Absolute calibration current ceiling (A).
+    pub calib_max_current_a: f32,
+}
+
+/// Per-axis supervisory decision returned by [`step_supervisor`].
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.h`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcSupervisorOutput {
+    /// Target clamped to the soft position window.
+    pub clamped_target: f32,
+    /// Voltage limit to program into the motor.
+    pub effective_voltage_limit: f32,
+    /// Current limit to program into the motor.
+    pub effective_current_limit: f32,
+    /// Current-PID voltage limit to program when in DC-current mode.
+    pub current_pid_limit: Option<f32>,
+    /// Active latched fault bits.
+    pub fault_flags: u16,
+    /// Whether the bridge must coast because of a latched fault.
+    pub disarm: bool,
+    /// Whether a calibration probe was active for this tick.
+    pub probe_active: bool,
+}
+
+/// Evaluate the safety supervisor and apply the per-axis probe/limit policy.
+///
+/// This is the portable version of the DC runner's per-tick block: evaluate
+/// safety, derive the effective voltage limit, then clamp voltage/current to
+/// the active calibration probe ceilings. The caller writes the returned
+/// limits into the motor and handles disarm/telemetry.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+pub fn step_supervisor(
+    supervisor: &mut SafetySupervisor,
+    input: &SafetyInput,
+    state: DcSupervisorState,
+) -> DcSupervisorOutput {
+    let safety = supervisor.evaluate(input);
+    let mut effective_voltage_limit = safety.effective_voltage_limit;
+    let mut effective_current_limit = state.current_limit;
+    let mut current_pid_limit = None;
+    let probe_active = state.probe_limit.is_some();
+
+    if let Some(probe_limit) = state.probe_limit {
+        effective_voltage_limit = effective_voltage_limit.min(state.calib_max_voltage_v.max(0.0));
+        if state.has_current_sense {
+            effective_current_limit = probe_limit.min(state.calib_max_current_a.max(0.0));
+            current_pid_limit = Some(effective_voltage_limit);
+        } else {
+            effective_voltage_limit = effective_voltage_limit.min(probe_limit);
+        }
+    }
+
+    DcSupervisorOutput {
+        clamped_target: safety.clamped_target,
+        effective_voltage_limit,
+        effective_current_limit,
+        current_pid_limit,
+        fault_flags: safety.fault_flags,
+        disarm: safety.disarm,
+        probe_active,
+    }
+}
+
+/// Outcome of applying a 2-DOF calibration result to the shared state.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+#[cfg(feature = "kinematics-2dof")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Calib2DApply {
+    /// Joint targets to program into the actuator assembly.
+    pub joint_targets: [f32; 2],
+    /// Whether the caller should publish a flash-save request.
+    pub request_flash_save: bool,
+}
+
+/// Apply a completed 2-DOF calibration result to `state` and `boundary_lut`.
+///
+/// Copies the discovered workspace boundary, homing mode, center mapping,
+/// joint targets, and (when present) the differential matrix into the portable
+/// configuration, clears the pending calibration commands, and returns the
+/// changes the runner must publish.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+#[cfg(feature = "kinematics-2dof")]
+pub fn apply_calib2d_result<const N: usize, const S: usize, const LUT_N: usize>(
+    state: &mut DcRunnerState<N, S, KinematicsConfig<LUT_N>>,
+    boundary_lut: &mut BoundaryLut2D<LUT_N>,
+    result: &Calib2DResult<LUT_N>,
+) -> Calib2DApply {
+    state.kin.boundary_enabled = true;
+    state.kin.homing_mode = result.homing_mode as u8;
+    state.kin.boundary_center = result.boundary.center;
+    state.kin.boundary_margin = result.boundary.margin;
+    state.kin.boundary_r_max = result.boundary.r_max;
+    state.kin.m_zero = result.m_zero;
+    state.kin.corner_phi = result.corner_phi;
+    state.kin.corner_stop = result.corner_stop;
+    if let Some(matrix) = result.diff_matrix {
+        state.kin.diff_matrix = [matrix[0][0], matrix[0][1], matrix[1][0], matrix[1][1]];
+    }
+
+    let mut joint_targets = [0.0f32; 2];
+    joint_targets[0] = result.boundary.center[0];
+    joint_targets[1] = result.boundary.center[1];
+    if !state.joint_targets.is_empty() {
+        state.joint_targets[0] = joint_targets[0];
+    }
+    if state.joint_targets.len() > 1 {
+        state.joint_targets[1] = joint_targets[1];
+    }
+    state.calib_2d_progress = LUT_N as u8;
+    for motor in state.motors.iter_mut() {
+        motor.calib_cmd = 0;
+    }
+    *boundary_lut = result.boundary;
+
+    Calib2DApply {
+        joint_targets,
+        request_flash_save: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_table::error_flags;
+    #[cfg(feature = "kinematics-2dof")]
+    use crate::kinematics::{
+        BoundaryLut2D, Calib2DResult, DcRunnerState, HomingMode, KinematicsConfig,
+        SharedServoDefaults,
+    };
+    use crate::motor::dc::DummyCurrentSense;
+    use crate::motor::dc::DummySensor;
+    use crate::motor::enums::MotionControlType;
+    use crate::safety::SafetyConfig;
+    use crate::traits::driver::DCDriverParams;
+    use core::cell::Cell;
+
+    struct TestClock {
+        us: Cell<u32>,
+    }
+
+    impl TestClock {
+        const fn new() -> Self {
+            Self { us: Cell::new(0) }
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now_us(&self) -> u32 {
+            self.us.get()
+        }
+    }
+
+    struct MockDCDriver {
+        params: DCDriverParams,
+        enabled: bool,
+    }
+
+    impl MockDCDriver {
+        fn new() -> Self {
+            let mut params = DCDriverParams::new();
+            params.initialized = true;
+            params.voltage_power_supply = 12.0;
+            params.voltage_limit = 12.0;
+            Self {
+                params,
+                enabled: false,
+            }
+        }
+    }
+
+    impl DCDriver for MockDCDriver {
+        fn init(&mut self) -> Result<(), ()> {
+            self.params.initialized = true;
+            Ok(())
+        }
+
+        fn enable(&mut self) {
+            self.enabled = true;
+        }
+
+        fn disable(&mut self) {
+            self.enabled = false;
+        }
+
+        fn set_pwm(&mut self, _voltage: f32) {}
+
+        fn params(&self) -> &DCDriverParams {
+            &self.params
+        }
+
+        fn params_mut(&mut self) -> &mut DCDriverParams {
+            &mut self.params
+        }
+    }
+
+    type TestMotor<'a> =
+        DCMotor<'a, DummySensor<TestClock>, MockDCDriver, DummyCurrentSense, TestClock>;
+
+    #[test]
+    fn current_sense_probe_sets_fast_pid_and_captures_mode() {
+        let clock = TestClock::new();
+        let mut motor: TestMotor<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.torque_controller = TorqueControlType::voltage;
+        motor.current_limit = 1.5;
+
+        let saved = enter_calibration_probe(&mut motor, 2, true, DcProbeLimits::new(0.4, 4.8, 0.5));
+
+        assert_eq!(saved.torque_controller, TorqueControlType::voltage);
+        assert_eq!(saved.controller_mode, 2);
+        assert_eq!(motor.torque_controller, TorqueControlType::dc_current);
+        assert_eq!(motor.current_limit, 0.4);
+        assert_eq!(motor.PID_current_q.p(), 12.0);
+        assert_eq!(motor.PID_current_q.i(), 150.0);
+        assert_eq!(motor.PID_current_q.limit(), 4.8);
+    }
+
+    #[test]
+    fn voltage_only_probe_uses_probe_limit_as_voltage() {
+        let clock = TestClock::new();
+        let mut motor: TestMotor<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.torque_controller = TorqueControlType::dc_current;
+
+        let saved =
+            enter_calibration_probe(&mut motor, 3, false, DcProbeLimits::new(0.3, 4.8, 0.5));
+
+        assert_eq!(saved.torque_controller, TorqueControlType::dc_current);
+        assert_eq!(motor.torque_controller, TorqueControlType::voltage);
+        assert_eq!(motor.voltage_limit, 0.3);
+    }
+
+    #[test]
+    fn restore_probe_reinstates_saved_controller_and_limit() {
+        let clock = TestClock::new();
+        let mut motor: TestMotor<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.torque_controller = TorqueControlType::dc_current;
+        let saved = DcCalibSavedMode {
+            torque_controller: TorqueControlType::dc_current,
+            controller_mode: 1,
+        };
+
+        motor.enable();
+        let mode = restore_calibration_probe(&mut motor, saved, 2.0);
+
+        assert_eq!(mode, 1);
+        assert_eq!(motor.torque_controller, TorqueControlType::dc_current);
+        assert_eq!(motor.current_limit, 2.0);
+        assert_eq!(motor.enabled, 0);
+    }
+
+    fn supervisor() -> SafetySupervisor {
+        let mut cfg = SafetyConfig::default();
+        cfg.i_peak_max = 1.0;
+        cfg.voltage_limit = 12.0;
+        SafetySupervisor::new(cfg)
+    }
+
+    fn input() -> SafetyInput {
+        SafetyInput {
+            enabled: true,
+            control_mode: MotionControlType::torque,
+            target: 0.0,
+            bus_voltage: 12.0,
+            ..SafetyInput::default()
+        }
+    }
+
+    #[test]
+    fn current_probe_clamps_voltage_current_and_pid_limit() {
+        let mut sup = supervisor();
+        let state = DcSupervisorState {
+            current_limit: 1.5,
+            probe_limit: Some(0.4),
+            has_current_sense: true,
+            calib_max_voltage_v: 4.8,
+            calib_max_current_a: 0.5,
+        };
+
+        let out = step_supervisor(&mut sup, &input(), state);
+
+        assert!(out.probe_active);
+        assert!(!out.disarm);
+        assert!(out.effective_voltage_limit <= 4.8);
+        assert_eq!(out.effective_current_limit, 0.4);
+        assert_eq!(out.current_pid_limit, Some(out.effective_voltage_limit));
+    }
+
+    #[test]
+    fn voltage_probe_clamps_voltage_only() {
+        let mut sup = supervisor();
+        let state = DcSupervisorState {
+            current_limit: 1.5,
+            probe_limit: Some(0.3),
+            has_current_sense: false,
+            calib_max_voltage_v: 4.8,
+            calib_max_current_a: 0.5,
+        };
+
+        let out = step_supervisor(&mut sup, &input(), state);
+
+        assert!(out.probe_active);
+        assert!(out.effective_voltage_limit <= 0.3);
+        assert_eq!(out.effective_current_limit, 1.5);
+        assert_eq!(out.current_pid_limit, None);
+    }
+
+    #[test]
+    fn overcurrent_trips_disarm_and_fault_flags() {
+        let mut sup = supervisor();
+        let mut sample = input();
+        sample.current_a = 5.0;
+        let state = DcSupervisorState {
+            current_limit: 1.5,
+            probe_limit: None,
+            has_current_sense: true,
+            calib_max_voltage_v: 4.8,
+            calib_max_current_a: 0.5,
+        };
+
+        let mut out = step_supervisor(&mut sup, &sample, state);
+        for _ in 0..3 {
+            out = step_supervisor(&mut sup, &sample, state);
+        }
+
+        assert!(out.disarm);
+        assert_ne!(out.fault_flags & error_flags::OVERCURRENT, 0);
+        assert!(!out.probe_active);
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    fn calib2d_state() -> DcRunnerState<2, 2, KinematicsConfig<4>> {
+        DcRunnerState::<2, 2, KinematicsConfig<4>>::new_with_config(
+            SharedServoDefaults::default(),
+            0x03,
+            [0, 1],
+            ["alpha", "beta"],
+            KinematicsConfig::<4>::default(),
+        )
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    #[test]
+    fn calib2d_result_updates_config_progress_and_boundary() {
+        let mut state = calib2d_state();
+        state.motors[0].calib_cmd = 9;
+        state.motors[1].calib_cmd = 9;
+        let boundary = BoundaryLut2D::<4>::new([0.3, -0.2], [1.0, 1.1, 1.2, 1.3], 0.05);
+        let result = Calib2DResult::<4> {
+            boundary,
+            homing_mode: HomingMode::CornerAtBoot,
+            m_zero: [0.11, -0.22],
+            corner_phi: 0.7,
+            corner_stop: [0.8, 0.9],
+            max_motor_travel: [5.0, 5.5],
+            diff_matrix: Some([[1.0, -1.0], [0.5, 0.5]]),
+        };
+        let mut lut = BoundaryLut2D::<4>::disabled();
+
+        let applied = apply_calib2d_result(&mut state, &mut lut, &result);
+
+        assert!(applied.request_flash_save);
+        assert_eq!(applied.joint_targets, [0.3, -0.2]);
+        assert_eq!(state.joint_targets, [0.3, -0.2]);
+        assert_eq!(state.calib_2d_progress, 4);
+        assert!(state.kin.boundary_enabled);
+        assert_eq!(state.kin.homing_mode, 1);
+        assert_eq!(state.kin.boundary_center, [0.3, -0.2]);
+        assert_eq!(state.kin.boundary_margin, 0.05);
+        assert_eq!(state.kin.boundary_r_max, [1.0, 1.1, 1.2, 1.3]);
+        assert_eq!(state.kin.m_zero, [0.11, -0.22]);
+        assert_eq!(state.kin.corner_phi, 0.7);
+        assert_eq!(state.kin.corner_stop, [0.8, 0.9]);
+        assert_eq!(state.kin.diff_matrix, [1.0, -1.0, 0.5, 0.5]);
+        assert_eq!(lut.center, [0.3, -0.2]);
+        assert_eq!(lut.margin, 0.05);
+        assert!(lut.enabled);
+        assert!(state.motors.iter().all(|m| m.calib_cmd == 0));
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    #[test]
+    fn calib2d_result_without_diff_matrix_keeps_configured_matrix() {
+        let mut state = calib2d_state();
+        state.kin.diff_matrix = [0.25, 0.5, -0.25, 1.5];
+        let result = Calib2DResult::<4> {
+            boundary: BoundaryLut2D::<4>::new([1.0, 2.0], [0.5; 4], 0.01),
+            homing_mode: HomingMode::AbsoluteOnce,
+            m_zero: [0.0, 0.0],
+            corner_phi: 0.0,
+            corner_stop: [0.0, 0.0],
+            max_motor_travel: [0.0, 0.0],
+            diff_matrix: None,
+        };
+        let mut lut = BoundaryLut2D::<4>::disabled();
+
+        let applied = apply_calib2d_result(&mut state, &mut lut, &result);
+
+        assert_eq!(applied.joint_targets, [1.0, 2.0]);
+        assert_eq!(state.kin.diff_matrix, [0.25, 0.5, -0.25, 1.5]);
+        assert_eq!(state.kin.homing_mode, 0);
+        assert_eq!(state.kin.boundary_r_max, [0.5; 4]);
+    }
+}

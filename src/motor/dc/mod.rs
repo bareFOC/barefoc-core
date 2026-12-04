@@ -9,6 +9,15 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod commissioning;
+
+#[cfg(feature = "kinematics-2dof")]
+pub use commissioning::{apply_calib2d_result, Calib2DApply};
+pub use commissioning::{
+    enter_calibration_probe, restore_calibration_probe, step_supervisor, DcCalibSavedMode,
+    DcProbeLimits, DcSupervisorOutput, DcSupervisorState,
+};
+
 use core::ops::{Deref, DerefMut};
 
 use crate::common::time::Clock;

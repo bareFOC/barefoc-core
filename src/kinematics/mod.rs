@@ -22,6 +22,7 @@
 pub mod actuator;
 pub mod assembly;
 pub mod calibration;
+pub mod config;
 pub mod sensor;
 pub mod servo_state;
 pub mod trajectory;
@@ -50,6 +51,7 @@ pub use calibration::{
     recover_absolute_once, wrap_pi, Autonomous2DCalibrator, Calib2DConfig, Calib2DResult,
     HomingMode, Unwrap2D, PERIM_SAMPLES,
 };
+pub use config::KinematicsConfig;
 pub use sensor::{AxisView, DualSensorAdapter, MockSensor2D, Sensor2D};
 pub use trajectory::{MultiTurnAccumulator, TrapezoidalTrajectory};
 pub use transmission::{
