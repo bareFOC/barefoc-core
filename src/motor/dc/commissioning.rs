@@ -499,6 +499,7 @@ mod tests {
             corner_stop: [0.8, 0.9],
             max_motor_travel: [5.0, 5.5],
             diff_matrix: Some([[1.0, -1.0], [0.5, 0.5]]),
+            degraded: false,
         };
         let mut lut = BoundaryLut2D::<4>::disabled();
 
@@ -536,6 +537,7 @@ mod tests {
             corner_stop: [0.0, 0.0],
             max_motor_travel: [0.0, 0.0],
             diff_matrix: None,
+            degraded: false,
         };
         let mut lut = BoundaryLut2D::<4>::disabled();
 

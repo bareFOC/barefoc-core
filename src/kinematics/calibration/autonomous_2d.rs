@@ -61,6 +61,11 @@ pub struct Calib2DConfig {
     pub timeout_us: u32,
     /// Motor jog angle for `Sensor2D` coupling matrix discovery (rad).
     pub coupling_jog_rad: f32,
+    /// Resting joint-angle RMS noise $\sigma_\theta$ (rad), used to derive the
+    /// tap velocity threshold: `max(stall_vel_threshold, 4*sigma/0.032)` with
+    /// the 32 ms decimation window (`reports/edge_walk_2dof_calibration_design.md`
+    /// §5.1). Bench-measured placeholder for TMAG5273-class sensors.
+    pub angle_noise_sigma: f32,
 }
 
 impl Default for Calib2DConfig {
@@ -76,6 +81,7 @@ impl Default for Calib2DConfig {
             margin: 0.02,
             timeout_us: 5_000_000,
             coupling_jog_rad: 0.2,
+            angle_noise_sigma: 0.0005,
         }
     }
 }
@@ -130,6 +136,10 @@ pub struct Calib2DResult<const K: usize> {
     pub max_motor_travel: [f32; 2],
     /// Empirically measured $2 \times 2$ forward coupling matrix $\mathbf{T}$ (when available).
     pub diff_matrix: Option<[[f32; 2]; 2]>,
+    /// `true` when the measured Jacobian passed the persistence gate only in
+    /// the degraded conditioning band ($0.03 \le \rho(T) < 0.08$); the result
+    /// still finalized and persisted, but is flagged for host visibility.
+    pub degraded: bool,
 }
 
 /// Continuous `±π` angle unwrapper for 2-DOF joint angle pairs `[alpha, beta]`.
@@ -202,16 +212,12 @@ impl Unwrap2D {
 }
 
 /// Compute the 2D polygon centroid of a closed perimeter `pts` via the shoelace formula,
-/// falling back to the bounding-box midpoint if the polygon area is degenerate.
+/// falling back to the first point if the polygon area is degenerate.
 #[inline(never)]
 pub fn polygon_centroid(pts: &[[f32; 2]]) -> [f32; 2] {
     if pts.is_empty() {
         return [0.0, 0.0];
     }
-    let mut min_x = pts[0][0];
-    let mut max_x = pts[0][0];
-    let mut min_y = pts[0][1];
-    let mut max_y = pts[0][1];
     let mut area2 = 0.0f32;
     let mut cx6 = 0.0f32;
     let mut cy6 = 0.0f32;
@@ -219,18 +225,6 @@ pub fn polygon_centroid(pts: &[[f32; 2]]) -> [f32; 2] {
     for i in 0..n {
         let p0 = pts[i];
         let p1 = pts[(i + 1) % n];
-        if p0[0] < min_x {
-            min_x = p0[0];
-        }
-        if p0[0] > max_x {
-            max_x = p0[0];
-        }
-        if p0[1] < min_y {
-            min_y = p0[1];
-        }
-        if p0[1] > max_y {
-            max_y = p0[1];
-        }
         let cross = p0[0] * p1[1] - p1[0] * p0[1];
         area2 += cross;
         cx6 += (p0[0] + p1[0]) * cross;
@@ -240,7 +234,7 @@ pub fn polygon_centroid(pts: &[[f32; 2]]) -> [f32; 2] {
         let inv = 1.0 / (3.0 * area2);
         [cx6 * inv, cy6 * inv]
     } else {
-        [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)]
+        pts[0]
     }
 }
 
@@ -326,6 +320,57 @@ fn invert_2x2(m: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
     ])
 }
 
+/// Conditioning ratio $\rho(T) = |\det T| / \|T\|_F^2$ for a $2 \times 2$
+/// matrix (scale-free, no sqrt): 0.5 isotropic, $\approx0.123$ at 8:1 gain
+/// asymmetry, $\to 0$ singular. Persistence gate: $\rho \ge 0.03$ required,
+/// degraded band $0.03 \le \rho < 0.08$ (design report §6.2).
+#[inline(never)]
+fn conditioning_rho(t: &[[f32; 2]; 2]) -> f32 {
+    let det = t[0][0] * t[1][1] - t[0][1] * t[1][0];
+    let denom = t[0][0] * t[0][0] + t[0][1] * t[0][1] + t[1][0] * t[1][0] + t[1][1] * t[1][1];
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        libm::fabsf(det) / denom
+    }
+}
+
+/// Whether `p` lies strictly inside the closed polygon `pts` (ray-cast
+/// point-in-polygon). Used to validate a recentre candidate before adopting
+/// it as the star-probe centre; the chord seed is the fallback.
+#[inline(never)]
+fn centroid_is_interior(pts: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x_int = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Polar sector index of point `p` around `center` in a `K`-sector LUT.
+#[inline(never)]
+fn azimuth_sector<const K: usize>(center: [f32; 2], p: [f32; 2]) -> usize {
+    if K == 0 {
+        return 0;
+    }
+    let mut phi = libm::atan2f(p[1] - center[1], p[0] - center[0]);
+    if phi < 0.0 {
+        phi += _2PI;
+    }
+    ((phi / (_2PI / (K as f32))) as usize) % K
+}
+
 /// Wrap angle difference into `[-\pi, \pi]`.
 #[inline]
 pub fn wrap_pi(mut a: f32) -> f32 {
@@ -351,21 +396,47 @@ pub fn recover_absolute_once<T: Transmission<2, 2>>(
     tx.forward(&unwrapped)
 }
 
-/// Number of uniform azimuth samples captured during Phase A perimeter sweep.
+/// Number of boundary tap points retained during the perimeter sweep
+/// (star-probe taps fed to `polygon_centroid` for recentring).
 pub const PERIM_SAMPLES: usize = 32;
 
-/// Active phase of the 2-phase perimeter-sweep + empirical-Jacobian state machine.
+/// Tap-history ring depth: 32 samples spanning the ~32 ms decimation window
+/// at the 1 kHz runner tick (design report §5.1).
+const TAP_WINDOW: usize = 32;
+/// Decimation window target (us): velocity is the pose difference against
+/// the ring sample nearest 32 ms ago, divided by its actual age.
+const TAP_TAU_US: u32 = 32_000;
+/// Per-drive-step tap blanking window (us): ignores inrush/breakaway
+/// transients at each leg start (design report §5.2).
+const TAP_BLANK_US: u32 = 50_000;
+/// Current-conjunct fraction of the active limit vector norm (§5.2).
+const TAP_FRAC: f32 = 0.75;
+/// Break-free excursion threshold squared (0.04 rad)^2: joint excursion
+/// proving sustained motion during SeekEdge, sqrt-free comparison.
+const EPS_MOVE_SQ: f32 = 0.0016;
+/// Per-leg chord drive timeout (us).
+const CHORD_LEG_TIMEOUT_US: u32 = 2_500_000;
+/// SeekEdge full-revolution guard timeout (us).
+const SEEK_TIMEOUT_US: u32 = 10_000_000;
+/// Jacobian conditioning persistence floor $\rho_{\min}$ (§6.2).
+const RHO_MIN: f32 = 0.03;
+/// Upper edge of the degraded conditioning band $\rho < 0.08$ (§6.2).
+const RHO_DEGRADED_MAX: f32 = 0.08;
+
+/// Active phase of the break-free-chord perimeter-sweep state machine:
+/// `SeekEdge` (rotating break-free search) -> `ChordDrive` x2 (wall-to-wall
+/// centre seed) -> `Nudge` (balanced bidirectional differential pairs) ->
+/// `StarPullIn`/`StarProbe` (radial taps, one recentre iteration).
+/// Working state for each phase lives in dedicated calibrator fields so the
+/// enum payloads stay small.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PerimeterPhase {
     Idle,
-    Preload { start_us: u32 },
-    Sweep { start_us: u32, sample_idx: usize },
-    MoveToCenter { start_us: u32 },
-    Nudge1 { start_us: u32, j0: [f32; 2], m0: [f32; 2] },
-    ReturnFromNudge1 { start_us: u32 },
-    Nudge2 { start_us: u32, j0: [f32; 2], m0: [f32; 2] },
-    UnbindPullIn { sector: u8, start_us: u32 },
-    UnbindProbe { sector: u8 },
+    SeekEdge,
+    ChordDrive,
+    Nudge,
+    StarPullIn { sector: u8, start_us: u32 },
+    StarProbe { sector: u8 },
 }
 
 /// Active phase of the non-blocking 2-DOF star-scan state machine.
@@ -406,10 +477,53 @@ pub struct Autonomous2DCalibrator<const K: usize> {
     ray_prev_j: [f32; 2],
     perim_phase: PerimeterPhase,
     perim_pts: [[f32; 2]; PERIM_SAMPLES],
+    perim_pt_count: usize,
     perim_visited: [bool; K],
-    perim_inv_coarse: Option<[[f32; 2]; 2]>,
-    perim_col0: [f32; 2],
+    star_targets: [bool; K],
+    star_pass_visited: [bool; K],
+    star_pass: u8,
+    star_drive: [f32; 2],
+    perim_inv: Option<[[f32; 2]; 2]>,
     perim_diff_matrix: [[f32; 2]; 2],
+    perim_degraded: bool,
+    // Tap detection (decimated velocity + vector-norm current, §5).
+    tap_hist: [[f32; 2]; TAP_WINDOW],
+    tap_hist_us: [u32; TAP_WINDOW],
+    tap_hist_head: usize,
+    tap_hist_count: usize,
+    tap_step_start_us: u32,
+    tap_confirm: usize,
+    tap_v_low: f32,
+    // SeekEdge + break-free.
+    seek_theta: f32,
+    seek_last_us: u32,
+    seek_start_us: u32,
+    seek_j0: [f32; 2],
+    seek_max_exc2: f32,
+    seek_primed: bool,
+    // ChordDrive x2.
+    chord_idx: u8,
+    chord_leg: u8,
+    chord_dir: [f32; 2],
+    chord_leg_start_us: u32,
+    chord_e_far: [f32; 2],
+    chord_e_near: [f32; 2],
+    chord_u: [[f32; 2]; 2],
+    chord_dj: [[f32; 2]; 2],
+    // Balanced differential nudges.
+    nudge_t_us: u32,
+    nudge_retried: bool,
+    nudge_dir: u8,
+    nudge_seg: u8,
+    nudge_seg_start_us: u32,
+    nudge_j0: [f32; 2],
+    nudge_j1: [f32; 2],
+    nudge_dj_minus: [f32; 2],
+    nudge_pair: [[f32; 2]; 2],
+    nudge_single: [[f32; 2]; 2],
+    nudge_pair_valid: [bool; 2],
+    nudge_single_valid: [bool; 2],
+    nudge_clipped: bool,
 }
 
 impl<const K: usize> Autonomous2DCalibrator<K> {
@@ -440,10 +554,49 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             ray_prev_j: [0.0, 0.0],
             perim_phase: PerimeterPhase::Idle,
             perim_pts: [[0.0, 0.0]; PERIM_SAMPLES],
+            perim_pt_count: 0,
             perim_visited: [false; K],
-            perim_inv_coarse: None,
-            perim_col0: [0.0, 0.0],
-            perim_diff_matrix: [[0.5, 0.5], [0.5, -0.5]],
+            star_targets: [false; K],
+            star_pass_visited: [false; K],
+            star_pass: 0,
+            star_drive: [0.0, 0.0],
+            perim_inv: None,
+            perim_diff_matrix: [[0.0, 0.0], [0.0, 0.0]],
+            perim_degraded: false,
+            tap_hist: [[0.0, 0.0]; TAP_WINDOW],
+            tap_hist_us: [0; TAP_WINDOW],
+            tap_hist_head: 0,
+            tap_hist_count: 0,
+            tap_step_start_us: 0,
+            tap_confirm: 0,
+            tap_v_low: 0.05,
+            seek_theta: 0.0,
+            seek_last_us: 0,
+            seek_start_us: 0,
+            seek_j0: [0.0, 0.0],
+            seek_max_exc2: 0.0,
+            seek_primed: false,
+            chord_idx: 0,
+            chord_leg: 0,
+            chord_dir: [1.0, 0.0],
+            chord_leg_start_us: 0,
+            chord_e_far: [0.0, 0.0],
+            chord_e_near: [0.0, 0.0],
+            chord_u: [[0.0, 0.0]; 2],
+            chord_dj: [[0.0, 0.0]; 2],
+            nudge_t_us: 100_000,
+            nudge_retried: false,
+            nudge_dir: 0,
+            nudge_seg: 0,
+            nudge_seg_start_us: 0,
+            nudge_j0: [0.0, 0.0],
+            nudge_j1: [0.0, 0.0],
+            nudge_dj_minus: [0.0, 0.0],
+            nudge_pair: [[0.0, 0.0]; 2],
+            nudge_single: [[0.0, 0.0]; 2],
+            nudge_pair_valid: [false; 2],
+            nudge_single_valid: [false; 2],
+            nudge_clipped: false,
         }
     }
 
@@ -704,6 +857,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             corner_stop,
             max_motor_travel: travel,
             diff_matrix: None,
+            degraded: false,
         })
     }
 
@@ -946,6 +1100,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                             corner_stop,
                             max_motor_travel: travel,
                             diff_matrix: None,
+                            degraded: false,
                         }));
                     }
                 }
@@ -979,13 +1134,14 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         self.perim_phase != PerimeterPhase::Idle
     }
 
-    /// Initialize the 2-phase 2-DOF calibration:
-    /// - **Phase A**: $0^\circ \to 360^\circ$ rotating drive sweep to trace the true physical
-    ///   boundary regardless of boot pose or `diff_matrix`, compute geometric centroid, and
-    ///   conservatively min-bin into `BoundaryLut2D<K>`.
-    /// - **Phase B**: Move toward `center`, run two orthogonal motor nudges to measure the
-    ///   empirical $2 \times 2$ `diff_matrix`, and run a radial unbind pass for any skipped or
-    ///   bound sectors.
+    /// Initialize the break-free-chord 2-DOF calibration (wire cmd 9):
+    /// rotating `SeekEdge` break-free search, two wall-to-wall chords seeding
+    /// an interior centre, always-on bidirectional differential centre nudges
+    /// under the $\rho$ conditioning gate, then star radial probes with one
+    /// recentre iteration. Works from any start pose (centre, interior,
+    /// boundary, corner); a seized joint aborts without producing a result.
+    /// Progress map: Seek 0-10, Chords 10-30, Nudges 30-45, Star 45-85,
+    /// Recentre 85-100 (see `step_perimeter_sweep`).
     pub fn start_perimeter_sweep(
         &mut self,
         init_m: [f32; 2],
@@ -1003,56 +1159,345 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         self.star_m_min = init_m;
         self.star_m_max = init_m;
         self.star_r_max = [0.0; K];
-        self.perim_pts = [[0.0, 0.0]; PERIM_SAMPLES];
+        // Tap-point contents are governed by perim_pt_count (reset by
+        // begin_star_pass); chord/nudge working poses are written before
+        // they are read, so only phase-selection state resets here.
+        self.perim_pt_count = 0;
         self.perim_visited = [false; K];
-        self.perim_inv_coarse = None;
-        self.perim_col0 = [0.0, 0.0];
-        self.perim_diff_matrix = [[0.5, 0.5], [0.5, -0.5]];
-        self.perim_phase = PerimeterPhase::Preload { start_us: now_us };
+        self.star_pass = 0;
+        self.perim_inv = None;
+        self.perim_degraded = false;
+        self.tap_hist_head = 0;
+        self.tap_hist_count = 0;
+        self.tap_confirm = 0;
+        self.tap_v_low = self
+            .config
+            .stall_vel_threshold
+            .max(4.0 * self.config.angle_noise_sigma / (TAP_TAU_US as f32 * 1e-6));
+        self.tap_step_start_us = now_us;
+        self.seek_theta = 0.0;
+        self.seek_last_us = now_us;
+        self.seek_start_us = now_us;
+        self.seek_max_exc2 = 0.0;
+        self.seek_primed = false;
+        self.nudge_t_us = 100_000;
+        self.nudge_retried = false;
+        self.nudge_pair_valid = [false; 2];
+        self.nudge_single_valid = [false; 2];
+        self.nudge_clipped = false;
+        self.perim_phase = PerimeterPhase::SeekEdge;
         Ok(())
     }
 
-    /// Drive motors toward `self.star_center` using `inv_m` (clamped to `probe_limit`).
-    #[inline(never)]
-    fn drive_toward_center<M1, M2, C>(
-        &self,
-        m1: &mut M1,
-        m2: &mut M2,
-        cur_j: [f32; 2],
-        inv_m: Option<[[f32; 2]; 2]>,
-        clock: &C,
-    ) -> f32
+    /// Command both motors with drive vector `u` and run one FOC tick each.
+    #[inline]
+    fn drive_pair<M1, M2, C>(m1: &mut M1, m2: &mut M2, u: [f32; 2], clock: &C)
     where
         M1: MotorControl<C>,
         M2: MotorControl<C>,
         C: Clock,
     {
-        let err = [self.star_center[0] - cur_j[0], self.star_center[1] - cur_j[1]];
-        let dist = libm::sqrtf(err[0] * err[0] + err[1] * err[1]);
-        let lim = self.config.probe_limit;
-        let (u1, u2) = if let Some(inv) = inv_m {
-            let ux = inv[0][0] * err[0] + inv[0][1] * err[1];
-            let uy = inv[1][0] * err[0] + inv[1][1] * err[1];
-            let max_u = libm::fabsf(ux).max(libm::fabsf(uy));
-            if max_u > 1e-6 {
-                let scale = (lim * (dist * 3.0).min(1.0)) / max_u;
-                (ux * scale, uy * scale)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
-        m1.move_motor(u1.clamp(-lim, lim), clock);
-        m2.move_motor(u2.clamp(-lim, lim), clock);
+        m1.move_motor(u[0], clock);
+        m2.move_motor(u[1], clock);
         m1.loop_foc(clock);
         m2.loop_foc(clock);
-        dist
     }
 
-    fn next_unvisited_sector(&self, after: Option<usize>) -> Option<usize> {
+    /// Record one joint pose in the 32-sample tap-history ring (once per step tick).
+    #[inline(never)]
+    fn push_tap_hist(&mut self, cur_j: [f32; 2], now_us: u32) {
+        let idx = self.tap_hist_head;
+        self.tap_hist[idx] = cur_j;
+        self.tap_hist_us[idx] = now_us;
+        self.tap_hist_head = (idx + 1) % TAP_WINDOW;
+        if self.tap_hist_count < TAP_WINDOW {
+            self.tap_hist_count += 1;
+        }
+    }
+
+    /// Restart the per-drive-step tap blanking window and confirm counter.
+    #[inline(never)]
+    fn begin_drive_step(&mut self, now_us: u32) {
+        self.tap_step_start_us = now_us;
+        self.tap_confirm = 0;
+    }
+
+    /// Edge-tap evaluation (design report §5): decimated joint velocity
+    /// (pose difference against the ring sample nearest 32 ms ago — the
+    /// 32-tick difference at a 1 kHz tick, tick-rate robust in host tests)
+    /// AND, when current sense is active, the per-axis-normalised
+    /// vector-norm current conjunct
+    /// $\sum (I_k/I_{lim,k})^2 > \text{tap\_frac}^2 \sum (u_k/u_{max,k})^2$.
+    /// Blanks 50 ms per drive step; confirm counts cap at 50 ticks
+    /// current-assisted / 120 angle-only (config `stall_confirm_samples`
+    /// acts as an upper-bound override, e.g. smaller in host tests).
+    /// `current_limits` all-zero selects angle-only mode.
+    #[inline(never)]
+    fn tap_fired(
+        &mut self,
+        cur_j: [f32; 2],
+        currents: [f32; 2],
+        drive: [f32; 2],
+        current_limits: [f32; 2],
+        now_us: u32,
+    ) -> bool {
+        if now_us.wrapping_sub(self.tap_step_start_us) < TAP_BLANK_US || self.tap_hist_count < 4 {
+            self.tap_confirm = 0;
+            return false;
+        }
+        // Decimated difference against the oldest ring sample (32 ticks ago
+        // at a 1 kHz tick), divided by its actual age.
+        let idx = if self.tap_hist_count >= TAP_WINDOW {
+            self.tap_hist_head
+        } else {
+            0
+        };
+        let age_s = now_us.wrapping_sub(self.tap_hist_us[idx]) as f32 * 1e-6;
+        if age_s < 0.008 {
+            self.tap_confirm = 0;
+            return false;
+        }
+        let old = self.tap_hist[idx];
+        let dx = cur_j[0] - old[0];
+        let dy = cur_j[1] - old[1];
+        let vel = libm::sqrtf(dx * dx + dy * dy) / age_s;
+        let assisted = current_limits[0] > 1e-6 && current_limits[1] > 1e-6;
+        let conjunct = if assisted {
+            let umax = self.config.probe_limit.max(1e-6);
+            let i0 = currents[0] / current_limits[0];
+            let i1 = currents[1] / current_limits[1];
+            let u0 = drive[0] / umax;
+            let u1 = drive[1] / umax;
+            i0 * i0 + i1 * i1 > TAP_FRAC * TAP_FRAC * (u0 * u0 + u1 * u1)
+        } else {
+            true
+        };
+        if vel < self.tap_v_low && conjunct {
+            self.tap_confirm += 1;
+        } else {
+            self.tap_confirm = 0;
+        }
+        let cap = if assisted { 50 } else { 120 };
+        let required = self.config.stall_confirm_samples.min(cap).max(1);
+        self.tap_confirm >= required
+    }
+
+    /// Abort the perimeter sweep with no result (runner retains the previous
+    /// calibration; nothing is persisted on this path).
+    fn abort_perimeter(&mut self, err: CalibrationError) -> CalibrationError {
+        self.perim_phase = PerimeterPhase::Idle;
+        self.state = CalibState::Idle;
+        err
+    }
+
+    /// Next star-probe target sector strictly after `after` in this pass.
+    fn next_star_target(&self, after: Option<usize>) -> Option<usize> {
         let start = after.map(|s| s + 1).unwrap_or(0);
-        (start..K).find(|&k| !self.perim_visited[k])
+        (start..K).find(|&k| self.star_targets[k])
+    }
+
+    /// Arithmetic mean of the retained tap points (recentre candidate;
+    /// for full-azimuth tap sets this tracks the polygon centroid to
+    /// within chord sagitta, at a fraction of the code size).
+    #[inline(never)]
+    fn tap_points_mean(&self) -> [f32; 2] {
+        let n = self.perim_pt_count.max(1) as f32;
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for i in 0..self.perim_pt_count {
+            sx += self.perim_pts[i][0];
+            sy += self.perim_pts[i][1];
+        }
+        let inv_n = 1.0 / n;
+        [sx * inv_n, sy * inv_n]
+    }
+
+    /// Begin a star pass (pass 0 seed / pass 1 recentre-refine): clears the
+    /// per-pass tap points and measured-bin visited flags. `star_targets`
+    /// must be set by the caller first. Returns `false` if no target remains.
+    /// Compute the outward drive vector for `sector` via `T_nudge^-1`
+    /// azimuth (max-component normalised to `probe_limit`), store it in
+    /// `star_drive`, and enter the timed-retreat pull-in phase. The retreat
+    /// drives `-star_drive` for 350 ms (open-loop return toward the centre
+    /// region from the previous tap), then `StarProbe` drives `star_drive`
+    /// outward; radii are measured from `star_center` at the tap and binned
+    /// by measured azimuth, so exact retreat depth is not critical.
+    #[inline(never)]
+    fn enter_star_pullin(&mut self, sector: u8, now_us: u32) {
+        let lim = self.config.probe_limit;
+        let phi = _2PI * (sector as f32) / (K as f32);
+        let ux = crate::math::trig_lut::cos_lut(phi);
+        let uy = crate::math::trig_lut::sin_lut(phi);
+        self.star_drive = if let Some(inv) = self.perim_inv {
+            let rx = inv[0][0] * ux + inv[0][1] * uy;
+            let ry = inv[1][0] * ux + inv[1][1] * uy;
+            let max_r = libm::fabsf(rx).max(libm::fabsf(ry));
+            if max_r > 1e-6 {
+                let scale = lim / max_r;
+                [rx * scale, ry * scale]
+            } else {
+                [lim * ux, lim * uy]
+            }
+        } else {
+            [lim * ux, lim * uy]
+        };
+        self.perim_phase = PerimeterPhase::StarPullIn {
+            sector,
+            start_us: now_us,
+        };
+    }
+
+    fn begin_star_pass(&mut self, pass: u8, now_us: u32) -> bool {
+        self.star_pass = pass;
+        self.star_pass_visited = [false; K];
+        self.perim_pt_count = 0;
+        match self.next_star_target(None) {
+            Some(sec) => {
+                self.enter_star_pullin(sec as u8, now_us);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Enter `ChordDrive` for chord `idx` (0 = `theta_freeze`, 1 = +90 deg).
+    #[inline(never)]
+    fn start_chord(&mut self, idx: u8, dir: [f32; 2], now_us: u32) {
+        self.chord_idx = idx;
+        self.chord_leg = 0;
+        self.chord_dir = dir;
+        self.chord_leg_start_us = now_us;
+        self.perim_phase = PerimeterPhase::ChordDrive;
+        self.begin_drive_step(now_us);
+        self.progress = 10 + idx * 10;
+    }
+
+    /// Advance the chord leg, restarting its timeout and tap blanking.
+    #[inline(never)]
+    fn chord_goto_leg(&mut self, leg: u8, now_us: u32) {
+        self.chord_leg = leg;
+        self.chord_leg_start_us = now_us;
+        self.begin_drive_step(now_us);
+    }
+
+    /// Advance the nudge segment, restarting its timer and tap blanking.
+    #[inline(never)]
+    fn nudge_goto(&mut self, seg: u8, now_us: u32) {
+        self.nudge_seg = seg;
+        self.nudge_seg_start_us = now_us;
+        self.begin_drive_step(now_us);
+    }
+
+    /// (Re)enter the balanced nudge waveform at direction 0, segment 0.
+    fn reset_nudge_attempt(&mut self, now_us: u32) {
+        self.nudge_dir = 0;
+        self.nudge_seg = 0;
+        self.nudge_seg_start_us = now_us;
+        self.nudge_pair_valid = [false; 2];
+        self.nudge_single_valid = [false; 2];
+        self.nudge_clipped = false;
+        self.perim_phase = PerimeterPhase::Nudge;
+        self.begin_drive_step(now_us);
+    }
+
+    /// Evaluate a completed nudge attempt: pair differences (single-ended
+    /// fallback per clipped direction), locked-denominator recovery of T,
+    /// and the rho + chord-handedness persistence gate. On success enters
+    /// the star pass; on clip/gate failure schedules the single 0.5x retry
+    /// or aborts without a result.
+    #[inline(never)]
+    fn finish_nudge_attempt(
+        &mut self,
+        now_us: u32,
+        lim: f32,
+    ) -> Result<(), CalibrationError> {
+        let d = 0.8 * lim;
+        // Attempt complete: pair differences, with single-ended fallback
+        // per clipped direction (literal indices: no bounds-check code).
+        let mut ok0 = true;
+        let eff0 = if self.nudge_pair_valid[0] {
+            self.nudge_pair[0]
+        } else if self.nudge_single_valid[0] {
+            [2.0 * self.nudge_single[0][0], 2.0 * self.nudge_single[0][1]]
+        } else {
+            ok0 = false;
+            [0.0, 0.0]
+        };
+        let mut ok1 = true;
+        let eff1 = if self.nudge_pair_valid[1] {
+            self.nudge_pair[1]
+        } else if self.nudge_single_valid[1] {
+            [2.0 * self.nudge_single[1][0], 2.0 * self.nudge_single[1][1]]
+        } else {
+            ok1 = false;
+            [0.0, 0.0]
+        };
+        if (self.nudge_clipped || !ok0 || !ok1) && !self.nudge_retried {
+            self.nudge_retried = true;
+            self.nudge_t_us /= 2;
+            self.reset_nudge_attempt(now_us);
+            return Ok(());
+        }
+        if !ok0 || !ok1 {
+            return Err(self.abort_perimeter(CalibrationError::InvalidState));
+        }
+        // Locked convention: denom 4*t*d == 2*(2*t*d),
+        // i.e. 0.2*u_nudge per single leg at t=100 ms.
+        let t_s = self.nudge_t_us as f32 * 1e-6;
+        let inv_denom = 1.0 / (4.0 * t_s * d);
+        let cand = [
+            [
+                (eff0[0] + eff1[0]) * inv_denom,
+                (eff0[0] - eff1[0]) * inv_denom,
+            ],
+            [
+                (eff0[1] + eff1[1]) * inv_denom,
+                (eff0[1] - eff1[1]) * inv_denom,
+            ],
+        ];
+        let rho = conditioning_rho(&cand);
+        let u0 = self.chord_u[0];
+        let tu00 = cand[0][0] * u0[0] + cand[0][1] * u0[1];
+        let tu01 = cand[1][0] * u0[0] + cand[1][1] * u0[1];
+        let u1v = self.chord_u[1];
+        let tu10 = cand[0][0] * u1v[0] + cand[0][1] * u1v[1];
+        let tu11 = cand[1][0] * u1v[0] + cand[1][1] * u1v[1];
+        let sign_ok = tu00 * self.chord_dj[0][0] + tu01 * self.chord_dj[0][1] > 0.0
+            && tu10 * self.chord_dj[1][0] + tu11 * self.chord_dj[1][1] > 0.0;
+        match invert_2x2(cand) {
+            Some(inv) if rho >= RHO_MIN && sign_ok => {
+                self.perim_diff_matrix = cand;
+                self.perim_inv = Some(inv);
+                self.perim_degraded = rho < RHO_DEGRADED_MAX;
+                self.star_targets = [true; K];
+                if self.begin_star_pass(0, now_us) {
+                    return Ok(());
+                }
+                return Err(self.abort_perimeter(
+                    CalibrationError::InvalidState,
+                ));
+            }
+            _ => {
+                if !self.nudge_retried {
+                    self.nudge_retried = true;
+                    self.nudge_t_us /= 2;
+                    self.reset_nudge_attempt(now_us);
+                    return Ok(());
+                }
+                return Err(self.abort_perimeter(
+                    CalibrationError::InvalidState,
+                ));
+            }
+        }
+    }
+
+    /// Enter the nudge waveform at full 100 ms leg duration (first attempt).
+    #[inline(never)]
+    fn start_nudges(&mut self, now_us: u32) {
+        self.nudge_t_us = 100_000;
+        self.nudge_retried = false;
+        self.progress = 30;
+        self.reset_nudge_attempt(now_us);
     }
 
     #[inline(never)]
@@ -1100,19 +1545,37 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             corner_stop,
             max_motor_travel: travel,
             diff_matrix: Some(self.perim_diff_matrix),
+            degraded: self.perim_degraded,
         }
     }
 
-    /// Advance the 2-phase perimeter-sweep + empirical-Jacobian calibration by one tick.
+    /// Advance the break-free-chord calibration by one tick.
     ///
-    /// `m1` and `m2` must accept direct voltage/drive commands (`probe_limit` scale).
-    /// `cur_j` is the current unwrapped 2-DOF joint pose `[alpha, beta]` (rad).
+    /// `m1` and `m2` must accept direct voltage/drive commands (`probe_limit`
+    /// scale). `cur_j` is the current unwrapped 2-DOF joint pose
+    /// `[alpha, beta]` (rad). `currents` is the measured motor-current pair
+    /// `[I1, I2]` (A) and `current_limits` the per-motor active current
+    /// limits used to normalise the tap current conjunct; pass `[0.0, 0.0]`
+    /// limits for angle-only tap detection. `has_sensor_2d` only selects the
+    /// finalize homing mode — the centre nudges always run, including with a
+    /// 2D sensor, because they are the Jacobian persistence gate.
+    ///
+    /// Phase sequence (progress %): `SeekEdge` break-free search (0-10) ->
+    /// two wall-to-wall `ChordDrive`s seeding the centre (10-30) ->
+    /// balanced differential `Nudge`s under the $\rho$ conditioning and
+    /// chord-handedness gates (30-45) -> `StarPullIn`/`StarProbe` radial
+    /// taps binned by measured azimuth (45-85) -> one recentre refine pass
+    /// (85-100). Seized joints and ill-conditioned Jacobians abort with
+    /// `Err` and no result, leaving any previously persisted calibration
+    /// untouched in the runner.
     #[inline(never)]
     pub fn step_perimeter_sweep<M1, M2, C>(
         &mut self,
         m1: &mut M1,
         m2: &mut M2,
         cur_j: [f32; 2],
+        currents: [f32; 2],
+        current_limits: [f32; 2],
         clock: &C,
         has_sensor_2d: bool,
     ) -> Result<Option<Calib2DResult<K>>, CalibrationError>
@@ -1138,226 +1601,268 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         }
 
         let now = clock.now_us();
+        self.push_tap_hist(cur_j, now);
         let lim = self.config.probe_limit;
 
         match self.perim_phase {
             PerimeterPhase::Idle => Ok(None),
-            PerimeterPhase::Preload { start_us } => {
-                m1.move_motor(lim, clock);
-                m2.move_motor(0.0, clock);
-                m1.loop_foc(clock);
-                m2.loop_foc(clock);
-                if now.wrapping_sub(start_us) >= 250_000 {
-                    self.perim_phase = PerimeterPhase::Sweep {
-                        start_us: now,
-                        sample_idx: 0,
-                    };
+            PerimeterPhase::SeekEdge => {
+                if !self.seek_primed {
+                    self.seek_j0 = cur_j;
+                    self.seek_primed = true;
+                    self.seek_last_us = now;
+                    self.begin_drive_step(now);
+                }
+                let dt = now.wrapping_sub(self.seek_last_us) as f32 * 1e-6;
+                self.seek_last_us = now;
+                let rate = self.config.sweep_velocity.max(0.2);
+                self.seek_theta += rate * dt;
+                let ct = crate::math::trig_lut::cos_lut(self.seek_theta);
+                let st = crate::math::trig_lut::sin_lut(self.seek_theta);
+                let drive = [lim * ct, lim * st];
+                Self::drive_pair(m1, m2, drive, clock);
+
+                let edx = cur_j[0] - self.seek_j0[0];
+                let edy = cur_j[1] - self.seek_j0[1];
+                let exc2 = edx * edx + edy * edy;
+                if exc2 > self.seek_max_exc2 {
+                    self.seek_max_exc2 = exc2;
+                }
+                if exc2 >= EPS_MOVE_SQ {
+                    // First sustained motion: freeze this drive direction.
+                    // Taps before this point are blocked-cone samples only:
+                    // excursion gating (not tap state) drives the search.
+                    self.start_chord(0, [ct, st], now);
+                    return Ok(None);
+                }
+                if self.seek_theta >= _2PI {
+                    if self.seek_max_exc2 < EPS_MOVE_SQ {
+                        // Full revolution without break-free: seized joint.
+                        return Err(self.abort_perimeter(CalibrationError::InvalidState));
+                    }
+                    self.start_chord(0, [ct, st], now);
+                    return Ok(None);
+                }
+                if now.wrapping_sub(self.seek_start_us) >= SEEK_TIMEOUT_US {
+                    return Err(self.abort_perimeter(CalibrationError::StallTimeout));
                 }
                 Ok(None)
             }
-            PerimeterPhase::Sweep {
-                start_us,
-                mut sample_idx,
-            } => {
-                let sweep_dur_us = (_2PI / self.config.sweep_velocity.max(0.2) * 1_000_000.0)
-                    .clamp(1_500_000.0, 8_000_000.0);
-                let elapsed = now.wrapping_sub(start_us) as f32;
-                let frac = (elapsed / sweep_dur_us).min(1.0);
-                let theta = _2PI * frac;
-                let u1 = lim * crate::math::trig_lut::cos_lut(theta);
-                let u2 = lim * crate::math::trig_lut::sin_lut(theta);
-                m1.move_motor(u1, clock);
-                m2.move_motor(u2, clock);
-                m1.loop_foc(clock);
-                m2.loop_foc(clock);
 
-                while sample_idx < PERIM_SAMPLES
-                    && frac >= (sample_idx as f32) / (PERIM_SAMPLES as f32)
-                {
-                    self.perim_pts[sample_idx] = cur_j;
-                    sample_idx += 1;
-                }
-
-                self.current_ray = ((sample_idx * K) / PERIM_SAMPLES).min(K) as u8;
-                self.progress = 5 + ((sample_idx * 65) / PERIM_SAMPLES) as u8;
-
-                if sample_idx >= PERIM_SAMPLES {
-                    let center = polygon_centroid(&self.perim_pts);
-                    self.star_center = center;
-                    let (r_max, visited) =
-                        bin_perimeter_points_conservative::<K>(center, &self.perim_pts);
-                    self.star_r_max = r_max;
-                    self.perim_visited = visited;
-
-                    let p0 = self.perim_pts[0];
-                    let p_q1 = self.perim_pts[PERIM_SAMPLES / 4];
-                    let p_q2 = self.perim_pts[PERIM_SAMPLES / 2];
-                    let p_q3 = self.perim_pts[(3 * PERIM_SAMPLES) / 4];
-                    let coarse = [
-                        [p0[0] - p_q2[0], p_q1[0] - p_q3[0]],
-                        [p0[1] - p_q2[1], p_q1[1] - p_q3[1]],
-                    ];
-                    self.perim_inv_coarse = invert_2x2(coarse);
-                    self.progress = 72;
-                    self.perim_phase = PerimeterPhase::MoveToCenter { start_us: now };
+            PerimeterPhase::ChordDrive => {
+                let idx = self.chord_idx as usize;
+                let dir = self.chord_dir;
+                let drive = if self.chord_leg == 1 {
+                    [-lim * dir[0], -lim * dir[1]]
                 } else {
-                    self.perim_phase = PerimeterPhase::Sweep {
-                        start_us,
-                        sample_idx,
-                    };
-                }
-                Ok(None)
-            }
-            PerimeterPhase::MoveToCenter { start_us } => {
-                let dist = self.drive_toward_center(m1, m2, cur_j, self.perim_inv_coarse, clock);
-                if dist < 0.08 || now.wrapping_sub(start_us) >= 600_000 {
-                    self.progress = 75;
-                    self.perim_phase = PerimeterPhase::Nudge1 {
-                        start_us: now,
-                        j0: cur_j,
-                        m0: ma,
-                    };
-                }
-                Ok(None)
-            }
-            PerimeterPhase::Nudge1 { start_us, j0, m0 } => {
-                let u_nudge = 0.6 * lim;
-                m1.move_motor(u_nudge, clock);
-                m2.move_motor(0.0, clock);
-                m1.loop_foc(clock);
-                m2.loop_foc(clock);
-                if now.wrapping_sub(start_us) >= 200_000 {
-                    let dj = [cur_j[0] - j0[0], cur_j[1] - j0[1]];
-                    let dm = ma[0] - m0[0];
-                    self.perim_col0 = if libm::fabsf(dm) > 0.05 {
-                        [dj[0] / dm, dj[1] / dm]
-                    } else {
-                        [dj[0] / u_nudge, dj[1] / u_nudge]
-                    };
-                    self.progress = 80;
-                    self.perim_phase = PerimeterPhase::ReturnFromNudge1 { start_us: now };
-                }
-                Ok(None)
-            }
-            PerimeterPhase::ReturnFromNudge1 { start_us } => {
-                self.drive_toward_center(m1, m2, cur_j, self.perim_inv_coarse, clock);
-                if now.wrapping_sub(start_us) >= 150_000 {
-                    self.perim_phase = PerimeterPhase::Nudge2 {
-                        start_us: now,
-                        j0: cur_j,
-                        m0: ma,
-                    };
-                }
-                Ok(None)
-            }
-            PerimeterPhase::Nudge2 { start_us, j0, m0 } => {
-                let u_nudge = 0.6 * lim;
-                m1.move_motor(0.0, clock);
-                m2.move_motor(u_nudge, clock);
-                m1.loop_foc(clock);
-                m2.loop_foc(clock);
-                if now.wrapping_sub(start_us) >= 200_000 {
-                    let dj = [cur_j[0] - j0[0], cur_j[1] - j0[1]];
-                    let dm = ma[1] - m0[1];
-                    let col1 = if libm::fabsf(dm) > 0.05 {
-                        [dj[0] / dm, dj[1] / dm]
-                    } else {
-                        [dj[0] / u_nudge, dj[1] / u_nudge]
-                    };
-                    let cand = [[self.perim_col0[0], col1[0]], [self.perim_col0[1], col1[1]]];
-                    self.perim_diff_matrix = if invert_2x2(cand).is_some() {
-                        cand
-                    } else {
-                        [[0.5, 0.5], [0.5, -0.5]]
-                    };
-                    self.progress = 85;
-                    if let Some(sec) = self.next_unvisited_sector(None) {
-                        self.perim_phase = PerimeterPhase::UnbindPullIn {
-                            sector: sec as u8,
-                            start_us: now,
-                        };
-                    } else {
-                        return Ok(Some(self.finalize_perimeter_sweep(
-                            m1,
-                            m2,
-                            clock,
-                            has_sensor_2d,
-                        )));
+                    [lim * dir[0], lim * dir[1]]
+                };
+                Self::drive_pair(m1, m2, drive, clock);
+                self.progress =
+                    10 + (((self.chord_idx as u16) * 3 + (self.chord_leg as u16)) * 3) as u8;
+                let tapped = self.tap_fired(cur_j, currents, drive, current_limits, now);
+                let elapsed = now.wrapping_sub(self.chord_leg_start_us);
+                match self.chord_leg {
+                    0 => {
+                        if tapped {
+                            self.chord_e_far = cur_j;
+                            self.chord_goto_leg(1, now);
+                        } else if elapsed >= CHORD_LEG_TIMEOUT_US {
+                            return Err(self.abort_perimeter(CalibrationError::StallTimeout));
+                        }
+                    }
+                    1 => {
+                        if tapped {
+                            self.chord_e_near = cur_j;
+                            self.chord_u[idx] = [lim * dir[0], lim * dir[1]];
+                            self.chord_dj[idx] = [
+                                self.chord_e_far[0] - cur_j[0],
+                                self.chord_e_far[1] - cur_j[1],
+                            ];
+                            self.chord_goto_leg(2, now);
+                        } else if elapsed >= CHORD_LEG_TIMEOUT_US {
+                            return Err(self.abort_perimeter(CalibrationError::StallTimeout));
+                        }
+                    }
+                    _ => {
+                        let ex = [
+                            self.chord_e_far[0] - self.chord_e_near[0],
+                            self.chord_e_far[1] - self.chord_e_near[1],
+                        ];
+                        let dx = [
+                            cur_j[0] - self.chord_e_near[0],
+                            cur_j[1] - self.chord_e_near[1],
+                        ];
+                        let proj = dx[0] * ex[0] + dx[1] * ex[1];
+                        let half = 0.5 * (ex[0] * ex[0] + ex[1] * ex[1]);
+                        if proj >= half || tapped || elapsed >= CHORD_LEG_TIMEOUT_US {
+                            self.star_center = [
+                                0.5 * (self.chord_e_far[0] + self.chord_e_near[0]),
+                                0.5 * (self.chord_e_far[1] + self.chord_e_near[1]),
+                            ];
+                            if self.chord_idx == 0 {
+                                self.start_chord(1, [-dir[1], dir[0]], now);
+                            } else {
+                                self.start_nudges(now);
+                            }
+                        }
                     }
                 }
                 Ok(None)
             }
-            PerimeterPhase::UnbindPullIn { sector, start_us } => {
-                let inv_diff = invert_2x2(self.perim_diff_matrix);
-                let dist = self.drive_toward_center(m1, m2, cur_j, inv_diff, clock);
-                if dist < 0.08 || now.wrapping_sub(start_us) >= 350_000 {
+
+            PerimeterPhase::Nudge => {
+                let d = 0.8 * lim;
+                let ua = if self.nudge_dir == 0 { [d, d] } else { [d, -d] };
+                let seg = self.nudge_seg;
+                let drive = if seg == 0 || seg == 2 {
+                    ua
+                } else {
+                    [-ua[0], -ua[1]]
+                };
+                Self::drive_pair(m1, m2, drive, clock);
+                self.progress = 30 + self.nudge_dir * 8 + seg * 2;
+                let t = self.nudge_t_us;
+                let dur = if seg == 1 || seg == 2 { t } else { t / 2 };
+                let elapsed = now.wrapping_sub(self.nudge_seg_start_us);
+                let di = self.nudge_dir as usize;
+                let tapped = (seg == 1 || seg == 2)
+                    && self.tap_fired(cur_j, currents, drive, current_limits, now);
+                match seg {
+                    0 => {
+                        if elapsed >= dur {
+                            self.nudge_j0 = cur_j;
+                            self.nudge_goto(1, now);
+                        }
+                    }
+                    1 => {
+                        if tapped {
+                            self.nudge_clipped = true;
+                            self.nudge_goto(3, now);
+                        } else if elapsed >= dur {
+                            self.nudge_dj_minus = [
+                                cur_j[0] - self.nudge_j0[0],
+                                cur_j[1] - self.nudge_j0[1],
+                            ];
+                            self.nudge_single[di] = [
+                                -self.nudge_dj_minus[0],
+                                -self.nudge_dj_minus[1],
+                            ];
+                            self.nudge_single_valid[di] = true;
+                            self.nudge_j1 = cur_j;
+                            self.nudge_goto(2, now);
+                        }
+                    }
+                    2 => {
+                        if tapped {
+                            self.nudge_clipped = true;
+                            self.nudge_goto(3, now);
+                        } else if elapsed >= dur {
+                            let dj_plus = [
+                                cur_j[0] - self.nudge_j1[0],
+                                cur_j[1] - self.nudge_j1[1],
+                            ];
+                            self.nudge_pair[di] = [
+                                dj_plus[0] - self.nudge_dj_minus[0],
+                                dj_plus[1] - self.nudge_dj_minus[1],
+                            ];
+                            self.nudge_pair_valid[di] = true;
+                            self.nudge_goto(3, now);
+                        }
+                    }
+                    _ => {
+                        if elapsed >= dur {
+                            if self.nudge_dir == 0 {
+                                self.nudge_dir = 1;
+                                self.nudge_goto(0, now);
+                            } else {
+                                return match self.finish_nudge_attempt(now, lim) {
+                                    Ok(()) => Ok(None),
+                                    Err(e) => Err(e),
+                                };
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+
+            PerimeterPhase::StarPullIn { sector, start_us } => {
+                let retreat = [-self.star_drive[0], -self.star_drive[1]];
+                Self::drive_pair(m1, m2, retreat, clock);
+                if now.wrapping_sub(start_us) >= 350_000 {
                     self.ray_start_us = now;
                     self.ray_last_us = now;
-                    self.ray_stall_cnt = 0;
                     self.ray_prev_j = cur_j;
-                    self.perim_phase = PerimeterPhase::UnbindProbe { sector };
+                    self.begin_drive_step(now);
+                    self.perim_phase = PerimeterPhase::StarProbe { sector };
                 }
                 Ok(None)
             }
-            PerimeterPhase::UnbindProbe { sector } => {
+
+            PerimeterPhase::StarProbe { sector } => {
                 let k = sector as usize;
-                let phi = _2PI * (k as f32) / (K as f32);
-                let ux = crate::math::trig_lut::cos_lut(phi);
-                let uy = crate::math::trig_lut::sin_lut(phi);
-
-                let (u1, u2) = if let Some(inv) = invert_2x2(self.perim_diff_matrix) {
-                    let rx = inv[0][0] * ux + inv[0][1] * uy;
-                    let ry = inv[1][0] * ux + inv[1][1] * uy;
-                    let max_r = libm::fabsf(rx).max(libm::fabsf(ry));
-                    if max_r > 1e-6 {
-                        (lim * rx / max_r, lim * ry / max_r)
-                    } else {
-                        (lim * ux, lim * uy)
-                    }
-                } else {
-                    (lim * ux, lim * uy)
-                };
-
-                m1.move_motor(u1, clock);
-                m2.move_motor(u2, clock);
-                m1.loop_foc(clock);
-                m2.loop_foc(clock);
-
-                let dt = (now.wrapping_sub(self.ray_last_us) as f32 * 1e-6).max(1e-4);
-                self.ray_last_us = now;
-                let step_dx = cur_j[0] - self.ray_prev_j[0];
-                let step_dy = cur_j[1] - self.ray_prev_j[1];
-                let step_dist = libm::sqrtf(step_dx * step_dx + step_dy * step_dy);
-                let vel = step_dist / dt;
-                self.ray_prev_j = cur_j;
-
-                if vel < self.config.stall_vel_threshold {
-                    self.ray_stall_cnt += 1;
-                } else {
-                    self.ray_stall_cnt = 0;
-                }
-
+                let drive = self.star_drive;
+                Self::drive_pair(m1, m2, drive, clock);
+                let tapped = self.tap_fired(cur_j, currents, drive, current_limits, now);
                 let r_dx = cur_j[0] - self.star_center[0];
                 let r_dy = cur_j[1] - self.star_center[1];
                 let r_cur = libm::sqrtf(r_dx * r_dx + r_dy * r_dy);
                 let timed_out = now.wrapping_sub(self.ray_start_us) >= 1_000_000;
-                let stalled = self.ray_stall_cnt >= self.config.stall_confirm_samples;
-                let hit_max_r = r_cur >= self.config.max_radius;
 
-                if stalled || hit_max_r || timed_out {
+                if tapped || timed_out {
+                    self.progress = 45
+                        + (((self.star_pass as u16) * (K as u16) + (sector as u16)) * 40
+                            / (2 * (K as u16))) as u8;
                     if r_cur > 1e-4 {
-                        self.star_r_max[k] = if self.perim_visited[k] {
-                            self.star_r_max[k].min(r_cur)
+                        if self.perim_pt_count < PERIM_SAMPLES {
+                            self.perim_pts[self.perim_pt_count] = cur_j;
+                            self.perim_pt_count += 1;
+                        }
+                        // Bin by measured azimuth; min within a pass,
+                        // overwrite across passes (margin at finalize).
+                        let bin = azimuth_sector::<K>(self.star_center, cur_j);
+                        self.star_r_max[bin] = if self.star_pass_visited[bin] {
+                            self.star_r_max[bin].min(r_cur)
                         } else {
                             r_cur
                         };
-                        self.perim_visited[k] = true;
+                        self.star_pass_visited[bin] = true;
+                        self.perim_visited[bin] = true;
                     }
-                    if let Some(next_k) = self.next_unvisited_sector(Some(k)) {
-                        self.perim_phase = PerimeterPhase::UnbindPullIn {
-                            sector: next_k as u8,
-                            start_us: now,
-                        };
+                    if let Some(next_k) = self.next_star_target(Some(k)) {
+                        self.enter_star_pullin(next_k as u8, now);
+                    } else if self.star_pass == 0 {
+                        // Recentre: polygon centroid of this pass's taps,
+                        // interior-checked; fallback keeps the chord seed.
+                        let npts = self.perim_pt_count;
+                        let centroid = self.tap_points_mean();
+                        let valid = npts >= 3
+                            && centroid_is_interior(&self.perim_pts[..npts], centroid);
+                        let cdx = centroid[0] - self.star_center[0];
+                        let cdy = centroid[1] - self.star_center[1];
+                        let shift = libm::sqrtf(cdx * cdx + cdy * cdy);
+                        let shifted = valid && shift > self.config.margin;
+                        let any_unvisited = self.perim_visited.iter().any(|&v| !v);
+                        if shifted || any_unvisited {
+                            if shifted {
+                                self.star_center = centroid;
+                                self.star_targets = [true; K];
+                            } else {
+                                for kk in 0..K {
+                                    self.star_targets[kk] = !self.perim_visited[kk];
+                                }
+                            }
+                            if self.begin_star_pass(1, now) {
+                                return Ok(None);
+                            }
+                        }
+                        return Ok(Some(self.finalize_perimeter_sweep(
+                            m1,
+                            m2,
+                            clock,
+                            has_sensor_2d,
+                        )));
                     } else {
                         return Ok(Some(self.finalize_perimeter_sweep(
                             m1,
@@ -1369,6 +1874,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 }
                 Ok(None)
             }
+
         }
     }
 
@@ -1434,6 +1940,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             corner_stop,
             max_motor_travel,
             diff_matrix: None,
+            degraded: false,
         }
     }
 
@@ -1881,7 +2388,7 @@ mod tests {
         assert!(calib.is_perimeter_sweep_active());
 
         let mut result = None;
-        for _ in 0..2000 {
+        for _ in 0..20_000 {
             let u1 = m1.my_voltage.get();
             let u2 = m2.my_voltage.get();
             // Simulate first-order joint motion inside workspace bounds
@@ -1895,7 +2402,15 @@ mod tests {
             cur_j[1] += 0.4 * (target_j[1] - cur_j[1]);
 
             if let Some(res) = calib
-                .step_perimeter_sweep(&mut m1, &mut m2, cur_j, &clock, true)
+                .step_perimeter_sweep(
+                    &mut m1,
+                    &mut m2,
+                    cur_j,
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    &clock,
+                    true,
+                )
                 .unwrap()
             {
                 result = Some(res);
@@ -1907,6 +2422,7 @@ mod tests {
         assert!(!calib.is_perimeter_sweep_active());
         assert_eq!(calib.state, CalibState::Done);
         assert_eq!(res.homing_mode, HomingMode::AbsoluteOnce);
+        assert!(!res.degraded, "healthy rotated plant must not be degraded");
         assert!((res.boundary.center[0] - center_true[0]).abs() < 0.15);
         assert!((res.boundary.center[1] - center_true[1]).abs() < 0.15);
         let dm = res.diff_matrix.expect("empirical diff_matrix should be populated");
@@ -2037,7 +2553,7 @@ mod tests {
 
         let mut cur_j = [0.0f32, 0.0f32];
         let mut result = None;
-        for _ in 0..2000 {
+        for _ in 0..20_000 {
             let v1 = m1.driver().map(|d| d.voltage).unwrap_or(0.0);
             let v2 = m2.driver().map(|d| d.voltage).unwrap_or(0.0);
             if let Some(cs1) = m1.current_sense_mut() {
@@ -2046,16 +2562,37 @@ mod tests {
             if let Some(cs2) = m2.current_sense_mut() {
                 cs2.measured_a = v2 / 4.0;
             }
-            let target_j = [
-                (0.25 * (v1 + v2)).clamp(-0.5, 0.5),
-                (0.25 * (v1 - v2)).clamp(-0.5, 0.5),
-            ];
+            let raw_j = [0.25 * (v1 + v2), 0.25 * (v1 - v2)];
+            let target_j = [raw_j[0].clamp(-0.5, 0.5), raw_j[1].clamp(-0.5, 0.5)];
+            let saturated =
+                (target_j[0] - raw_j[0]).abs() > 1e-6 || (target_j[1] - raw_j[1]).abs() > 1e-6;
             cur_j[0] += 0.4 * (target_j[0] - cur_j[0]);
             cur_j[1] += 0.4 * (target_j[1] - cur_j[1]);
+            // Calib-step currents use the regulated model (commanded current
+            // in free motion, saturated at the wall); the motor PID above
+            // keeps its own v/4 feedback model.
+            let ia = if saturated {
+                probe_i * v1.signum()
+            } else {
+                m1.current_sp
+            };
+            let ib = if saturated {
+                probe_i * v2.signum()
+            } else {
+                m2.current_sp
+            };
 
             if let Some(res) = calib
-                .step_perimeter_sweep(&mut m1, &mut m2, cur_j, &clock, true)
-                .unwrap()
+                .step_perimeter_sweep(
+                    &mut m1,
+                    &mut m2,
+                    cur_j,
+                    [ia, ib],
+                    [probe_i, probe_i],
+                    &clock,
+                    true,
+                )
+                .unwrap_or_else(|e| panic!("DC abort {:?} phase={:?} progress={} chord_leg={} chord_idx={} nudge_dir={} seg={} cur_j={:?} v=({},{})", e, calib.perim_phase, calib.progress, calib.chord_leg, calib.chord_idx, calib.nudge_dir, calib.nudge_seg, cur_j, v1, v2))
             {
                 result = Some(res);
                 break;
@@ -2068,6 +2605,405 @@ mod tests {
         assert_eq!(calib.state, CalibState::Done);
         for &r in &res.boundary.r_max {
             assert!(r > 0.1, "expected positive radius, got {}", r);
+        }
+    }
+
+    // ---- Break-free chord test harness -------------------------------------
+    // Joint-space plant: requested pose = center + T_true * u, clamped to a
+    // box (or radial dent) workspace, first-order approach per 10 ms tick.
+    // Harness currents saturate at the per-axis limits when the request is
+    // clamped by the workspace, and track the commanded drive (current-mode
+    // regulation) in free motion.
+    struct ChordPlant {
+        t_true: [[f32; 2]; 2],
+        center: [f32; 2],
+        half: [f32; 4], // xmin, xmax, ymin, ymax offsets from center
+        radial_dent: bool,
+        cur: [f32; 2],
+        bias: [f32; 2], // per-tick drift (gravity), rad/tick
+        slew: f32,      // max applied-drive change per tick; 0 = unlimited
+        u_applied: [f32; 2],
+        seized: bool,
+        spike_hold: u32,
+        spike_done: bool,
+    }
+
+    impl ChordPlant {
+        fn new(t_true: [[f32; 2]; 2], half: [f32; 4], start: [f32; 2]) -> Self {
+            Self {
+                t_true,
+                center: [0.0, 0.0],
+                half,
+                radial_dent: false,
+                cur: start,
+                bias: [0.0, 0.0],
+                slew: 0.0,
+                u_applied: [0.0, 0.0],
+                seized: false,
+                spike_hold: 0,
+                spike_done: false,
+            }
+        }
+
+        fn clamp_ws(&self, p: [f32; 2]) -> [f32; 2] {
+            let dx = p[0] - self.center[0];
+            let dy = p[1] - self.center[1];
+            if self.radial_dent {
+                let r = libm::sqrtf(dx * dx + dy * dy);
+                if r < 1e-6 {
+                    return p;
+                }
+                let phi = libm::atan2f(dy, dx);
+                let mut dphi = phi - core::f32::consts::FRAC_PI_2;
+                if dphi > core::f32::consts::PI {
+                    dphi -= _2PI;
+                }
+                if dphi < -core::f32::consts::PI {
+                    dphi += _2PI;
+                }
+                let rmax = if libm::fabsf(dphi) < 0.35 { 0.30 } else { 0.60 };
+                if r > rmax {
+                    let s = rmax / r;
+                    [self.center[0] + dx * s, self.center[1] + dy * s]
+                } else {
+                    p
+                }
+            } else {
+                [
+                    (self.center[0] + dx.clamp(self.half[0], self.half[1])),
+                    (self.center[1] + dy.clamp(self.half[2], self.half[3])),
+                ]
+            }
+        }
+
+        /// Advance one tick under drive `u`; returns (cur_j, currents, saturated).
+        fn step(&mut self, u: [f32; 2]) -> ([f32; 2], [f32; 2], bool) {
+            let sat_currents = [
+                0.5 * if u[0] > 0.0 { 1.0 } else if u[0] < 0.0 { -1.0 } else { 0.0 },
+                0.5 * if u[1] > 0.0 { 1.0 } else if u[1] < 0.0 { -1.0 } else { 0.0 },
+            ];
+            if self.seized {
+                return (self.cur, sat_currents, true);
+            }
+            if self.spike_hold > 0 {
+                self.spike_hold -= 1;
+                return (self.cur, sat_currents, true);
+            }
+            let ua = if self.slew > 0.0 {
+                for i in 0..2 {
+                    let du = (u[i] - self.u_applied[i]).clamp(-self.slew, self.slew);
+                    self.u_applied[i] += du;
+                }
+                self.u_applied
+            } else {
+                u
+            };
+            let req = [
+                self.center[0] + self.t_true[0][0] * ua[0] + self.t_true[0][1] * ua[1],
+                self.center[1] + self.t_true[1][0] * ua[0] + self.t_true[1][1] * ua[1],
+            ];
+            let tgt = self.clamp_ws(req);
+            let saturated = (tgt[0] - req[0]).abs() > 1e-6 || (tgt[1] - req[1]).abs() > 1e-6;
+            self.cur[0] += 0.4 * (tgt[0] - self.cur[0]) + self.bias[0];
+            self.cur[1] += 0.4 * (tgt[1] - self.cur[1]) + self.bias[1];
+            self.cur = self.clamp_ws(self.cur);
+            // Current-mode regulation model: free-motion current tracks the
+            // commanded drive at 90% (conjunct satisfied by regulation, tap
+            // reduces to velocity collapse, design S5.2); at the wall the
+            // current saturates at the per-axis limit.
+            let currents = if saturated {
+                sat_currents
+            } else {
+                [0.225 * ua[0], 0.225 * ua[1]]
+            };
+            (self.cur, currents, saturated)
+        }
+    }
+
+    fn plant_setup(
+        _plant: &mut ChordPlant,
+        margin: f32,
+    ) -> (
+        Autonomous2DCalibrator<16>,
+        StepClock,
+        SimVoltageMotor,
+        SimVoltageMotor,
+    ) {
+        let mut m1 = SimVoltageMotor::new(0);
+        let mut m2 = SimVoltageMotor::new(1);
+        m1.voltage_cell = &m2.my_voltage;
+        m2.voltage_cell = &m1.my_voltage;
+        let mut cfg = Calib2DConfig::default();
+        cfg.sweep_velocity = 2.5;
+        cfg.probe_limit = 2.0;
+        cfg.stall_confirm_samples = 4;
+        cfg.margin = margin;
+        cfg.max_radius = 2.0;
+        let clock = StepClock::new();
+        let mut calib = Autonomous2DCalibrator::<16>::new(cfg);
+        calib.start_perimeter_sweep([0.0, 0.0], clock.now_us()).unwrap();
+        (calib, clock, m1, m2)
+    }
+
+    fn run_plant(
+        plant: &mut ChordPlant,
+        calib: &mut Autonomous2DCalibrator<16>,
+        clock: &StepClock,
+        m1: &mut SimVoltageMotor,
+        m2: &mut SimVoltageMotor,
+        max_ticks: u32,
+    ) -> Result<Option<Calib2DResult<16>>, CalibrationError> {
+        for _ in 0..max_ticks {
+            let u = [m1.my_voltage.get(), m2.my_voltage.get()];
+            let (cur_j, currents, _) = plant.step(u);
+            if let Some(res) =
+                calib.step_perimeter_sweep(m1, m2, cur_j, currents, [0.5, 0.5], clock, true)?
+            {
+                return Ok(Some(res));
+            }
+        }
+        Ok(None)
+    }
+
+    #[test]
+    fn tap_helper_fires_at_wall_both_modes_and_blanks_inrush() {
+        // Assisted (current) and angle-only modes both fire on a stopped,
+        // saturated pose; gravity-bias free motion never fires.
+        for assisted in [true, false] {
+            let limits = if assisted { [0.5, 0.5] } else { [0.0, 0.0] };
+            let currents = if assisted { [0.5, 0.5] } else { [0.0, 0.0] };
+            let mut calib = Autonomous2DCalibrator::<8>::new(Calib2DConfig::default());
+            let mut now = 0u32;
+            calib.begin_drive_step(0);
+            // Free motion at 2 rad/s with saturated currents: no tap.
+            let mut x = 0.0f32;
+            for _ in 0..10 {
+                calib.push_tap_hist([x, 0.0], now);
+                assert!(!calib.tap_fired([x, 0.0], currents, [2.0, 0.0], limits, now));
+                now += 10_000;
+                x += 0.02;
+            }
+            // Stopped at the wall: tap must fire within 200 ticks.
+            let mut fired = false;
+            for _ in 0..200 {
+                calib.push_tap_hist([x, 0.0], now);
+                if calib.tap_fired([x, 0.0], currents, [2.0, 0.0], limits, now) {
+                    fired = true;
+                    break;
+                }
+                now += 10_000;
+            }
+            assert!(fired, "tap should fire at stopped wall (assisted={})", assisted);
+        }
+
+        // Inrush blanking: prefill a stopped+saturated history, restart the
+        // drive step, and verify no tap inside the 50 ms blanking window.
+        let mut calib = Autonomous2DCalibrator::<8>::new(Calib2DConfig::default());
+        let mut now = 0u32;
+        for _ in 0..40 {
+            calib.push_tap_hist([0.5, 0.0], now);
+            now += 10_000;
+        }
+        calib.begin_drive_step(now);
+        for _ in 0..4 {
+            calib.push_tap_hist([0.5, 0.0], now);
+            assert!(!calib.tap_fired([0.5, 0.0], [0.5, 0.5], [2.0, 0.0], [0.5, 0.5], now));
+            now += 10_000;
+        }
+
+        // Gravity-bias free motion: constant 0.3 rad/s drift under full
+        // current must not false-tap (velocity conjunct blocks it).
+        let mut calib = Autonomous2DCalibrator::<8>::new(Calib2DConfig::default());
+        calib.begin_drive_step(0);
+        let mut now = 0u32;
+        let mut y = 0.0f32;
+        for _ in 0..120 {
+            calib.push_tap_hist([0.0, y], now);
+            assert!(!calib.tap_fired([0.0, y], [0.5, 0.5], [0.0, 2.0], [0.5, 0.5], now));
+            now += 10_000;
+            y += 0.003; // 0.3 rad/s at 10 ms ticks
+        }
+    }
+
+    #[test]
+    fn seek_seized_aborts_and_corner_start_breaks_free() {
+        let t_true = [[0.30f32, -0.20], [0.25, 0.35]];
+        // Seized joint: full revolution, no excursion -> Err, idle, no result.
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.0, 0.0]);
+        plant.seized = true;
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 5_000);
+        assert!(res.is_err(), "seized joint must abort");
+        assert!(!calib.is_perimeter_sweep_active());
+        assert_eq!(calib.state, CalibState::Idle);
+        assert!(calib.seek_theta >= _2PI || calib.seek_max_exc2 < EPS_MOVE_SQ);
+        assert!(calib.seek_max_exc2 < EPS_MOVE_SQ);
+
+        // Acute corner start at (+xmax, ymin): breaks free and completes.
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.6, -0.5]);
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000)
+            .expect("corner start should not error")
+            .expect("corner start should complete");
+        assert_eq!(calib.state, CalibState::Done);
+        assert!(res.boundary.center[0].abs() < 0.12);
+        assert!(res.boundary.center[1].abs() < 0.12);
+    }
+
+    #[test]
+    fn interior_start_at_80pct_seeds_interior_centre_via_full_chords() {
+        let t_true = [[0.30f32, -0.20], [0.25, 0.35]];
+        // Start at 80% of the +x radius.
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.48, 0.0]);
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000)
+            .expect("interior start should not error")
+            .expect("interior start should complete");
+        // Full wall-to-wall chords: both recorded chord displacements span
+        // most of the workspace (not the partial segment from the start).
+        let d0 = libm::hypotf(calib.chord_dj[0][0], calib.chord_dj[0][1]);
+        let d1 = libm::hypotf(calib.chord_dj[1][0], calib.chord_dj[1][1]);
+        assert!(d0 > 0.85, "chord 1 must reverse wall-to-wall, got {}", d0);
+        assert!(d1 > 0.75, "chord 2 must reverse wall-to-wall, got {}", d1);
+        // Centre interior in both axes, accurate vs ground truth.
+        assert!(res.boundary.center[0].abs() < 0.12);
+        assert!(res.boundary.center[1].abs() < 0.12);
+        assert!(res.diff_matrix.is_some());
+    }
+
+    #[test]
+    fn nudges_recover_reflected_rotated_and_asymmetric_matrices() {
+        // (T_true, expected sign pattern [m00, m01, m10, m11])
+        let cases: [([[f32; 2]; 2], [bool; 4]); 3] = [
+            // Reflected (det < 0)
+            ([[0.30, 0.35], [0.25, -0.20]], [true, true, true, false]),
+            // Rotated 135 degrees
+            ([[-0.20, -0.28], [0.28, -0.20]], [false, false, true, false]),
+            // 8:1-ish gain asymmetric positive
+            ([[0.80, 0.10], [0.05, 0.12]], [true, true, true, true]),
+        ];
+        for (t_true, signs) in cases {
+            let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.0, 0.0]);
+            let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+            let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000)
+                .expect("should not error")
+                .expect("should complete");
+            let dm = res.diff_matrix.expect("nudge matrix must be present");
+            assert_eq!(
+                [dm[0][0] > 0.0, dm[0][1] > 0.0, dm[1][0] > 0.0, dm[1][1] > 0.0],
+                signs,
+                "sign pattern mismatch for T_true={:?}, dm={:?}",
+                t_true,
+                dm
+            );
+            assert!(!res.degraded, "healthy plant must not be degraded");
+        }
+    }
+
+    #[test]
+    fn nudges_reject_gravity_bias_and_tolerate_backlash_slew() {
+        let t_true = [[0.30f32, -0.20], [0.25, 0.35]];
+        // Constant gravity drift 0.3 rad/s in +y per tick-time.
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.0, 0.0]);
+        plant.bias = [0.0, 0.003];
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000)
+            .expect("gravity bias must not abort")
+            .expect("gravity bias run should complete");
+        let dm = res.diff_matrix.expect("matrix present");
+        assert!(dm[0][0] > 0.0 && dm[0][1] < 0.0 && dm[1][0] > 0.0 && dm[1][1] > 0.0,
+            "gravity bias must cancel in pair differences, dm={:?}", dm);
+
+        // Backlash-like drive slew limiting (reversal dead time).
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.0, 0.0]);
+        plant.slew = 0.8;
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000)
+            .expect("backlash slew must not abort")
+            .expect("backlash slew run should complete");
+        let dm = res.diff_matrix.expect("matrix present");
+        let det = dm[0][0] * dm[1][1] - dm[0][1] * dm[1][0];
+        assert!(det > 0.0, "backlash-tolerant det sign, dm={:?}", dm);
+        assert!(dm[0][0] > 0.0 && dm[1][1] > 0.0);
+    }
+
+    #[test]
+    fn singular_nudge_pair_aborts_without_result() {
+        // Rank-1 plant: rho(T) ~ 0 must fail the persistence gate on both
+        // the full-duration and halved-duration attempts, aborting cleanly.
+        let t_true = [[0.30f32, 0.60], [0.15, 0.30]];
+        let mut plant = ChordPlant::new(t_true, [-1.6, 1.6, -1.6, 1.6], [0.0, 0.0]);
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 20_000);
+        assert!(res.is_err(), "singular pair must abort, got {:?}", res.ok());
+        assert!(!calib.is_perimeter_sweep_active());
+        assert_eq!(calib.state, CalibState::Idle);
+    }
+
+    #[test]
+    fn star_friction_spike_false_tap_recovered_by_overwrite() {
+        let t_true = [[0.30f32, -0.20], [0.25, 0.35]];
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.65, -0.5, 0.55], [0.0, 0.0]);
+        // Small margin so the one-sector centroid shift triggers pass 2.
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.01);
+        let mut result = None;
+        for _ in 0..30_000 {
+            // Arm a one-time friction spike during the first sector-0 probe.
+            if !plant.spike_done {
+                if let PerimeterPhase::StarProbe { sector } = calib.perim_phase {
+                    if sector == 0 {
+                        let r = libm::hypotf(plant.cur[0], plant.cur[1]);
+                        if r > 0.08 {
+                            plant.spike_hold = 80;
+                            plant.spike_done = true;
+                        }
+                    }
+                }
+            }
+            let u = [m1.my_voltage.get(), m2.my_voltage.get()];
+            let (cur_j, currents, _) = plant.step(u);
+            if let Some(res) =
+                calib.step_perimeter_sweep(&mut m1, &mut m2, cur_j, currents, [0.5, 0.5], &clock, true).unwrap()
+            {
+                result = Some(res);
+                break;
+            }
+        }
+        let res = result.expect("spike run should complete");
+        assert!(plant.spike_done, "friction spike must have been injected");
+        assert!(
+            res.boundary.r_max[0] > 0.52,
+            "refine pass must overwrite the false inward tap, got r0={}",
+            res.boundary.r_max[0]
+        );
+    }
+
+    #[test]
+    fn star_concave_workspace_lut_matches_ground_truth() {
+        let t_true = [[0.30f32, -0.20], [0.25, 0.35]];
+        let mut plant = ChordPlant::new(t_true, [-0.6, 0.6, -0.5, 0.5], [0.0, 0.0]);
+        plant.radial_dent = true;
+        let (mut calib, clock, mut m1, mut m2) = plant_setup(&mut plant, 0.02);
+        let res = run_plant(&mut plant, &mut calib, &clock, &mut m1, &mut m2, 30_000)
+            .expect("concave run should not error")
+            .expect("concave run should complete");
+        let mut within = 0usize;
+        for k in 0..16 {
+            let phi = _2PI * (k as f32) / 16.0;
+            let mut dphi = phi - core::f32::consts::FRAC_PI_2;
+            if dphi > core::f32::consts::PI {
+                dphi -= _2PI;
+            }
+            let true_r = if libm::fabsf(dphi) < 0.35 { 0.30 } else { 0.60 };
+            if (res.boundary.r_max[k] - true_r).abs() <= 0.15 {
+                within += 1;
+            }
+        }
+        assert!(within >= 14, "sector misattribution must be bounded, within={}", within);
+        // Dent sector (k=4, phi=pi/2) must read well inside the outer radius.
+        assert!(res.boundary.r_max[4] < 0.48, "dent sector, got {}", res.boundary.r_max[4]);
+        for &r in &res.boundary.r_max {
+            assert!(r > 0.1, "every sector positive, got {}", r);
         }
     }
 }
