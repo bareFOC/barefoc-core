@@ -147,7 +147,7 @@ impl ControlTable {
         self.write_f32(REG_TEMP_LIMIT_MCU, 75.0); // MCU thermal trip
         self.write_f32(REG_TEMP_LIMIT_MOTOR, 75.0); // Motor winding thermal trip
         self.write_f32(REG_MIN_BUS_VOLTAGE, 3.0); // 3.0 V undervoltage
-        self.write_f32(REG_MAX_BUS_VOLTAGE, 7.0); // 7.0 V overvoltage
+        self.write_f32(REG_MAX_BUS_VOLTAGE, 9.0); // 9.0 V overvoltage (2S LiPo: 8.4 V full + margin)
 
         // Default Control Gains
         self.write_f32(REG_POS_P_GAIN, 20.0);
