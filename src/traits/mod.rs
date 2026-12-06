@@ -14,7 +14,6 @@
 //! of this module.
 
 pub mod adc;
-pub mod bootloader;
 pub mod current_sense;
 pub mod driver;
 pub mod platform;
@@ -28,9 +27,6 @@ pub use adc::{
     AdcPin, BemfSample, BemfSampler, CsaGainControl, CsaGainError, LowSideFocSampleData,
     LowSideFocSampler,
 };
-#[cfg(feature = "boot")]
-pub use bootloader::BootTargetProvider;
-pub use bootloader::BootloaderHandoff;
 pub use current_sense::{CurrentSense, CurrentSenseBase};
 pub use driver::{DCDriver, DCDriverParams, DriverType, FOCDriver, FocDriverParams, NoPin, PhaseState};
 pub use platform::FocPlatform;

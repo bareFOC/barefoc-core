@@ -4,7 +4,6 @@ use crate::control_table::{
     ControlTable, REG_KP_VELOCITY, REG_SAVE_CONFIG_CMD, REG_VEL_P_GAIN,
 };
 use crate::motor::base::FOCMotor;
-use crate::traits::bootloader::BootloaderHandoff;
 use crate::traits::current_sense::CurrentSense;
 use crate::traits::driver::FOCDriver;
 use crate::traits::sensor::Sensor;
@@ -112,7 +111,7 @@ impl<'a> UnifiedTransportBridge<'a> {
     }
 
     /// Process commands and hooks (Flash commit, bootloader handoff, calibration).
-    pub fn process_commands<ST: ConfigStorage, B: BootloaderHandoff>(
+    pub fn process_commands<ST: ConfigStorage, B: FnMut()>(
         &mut self,
         storage: Option<&mut ST>,
         bootloader: Option<&mut B>,
@@ -125,7 +124,7 @@ impl<'a> UnifiedTransportBridge<'a> {
         }
         if self.table.check_and_clear_reboot_bootloader() {
             if let Some(bl) = bootloader {
-                bl.enter_bootloader();
+                bl();
             }
         }
     }

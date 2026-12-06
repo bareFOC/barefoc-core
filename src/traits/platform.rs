@@ -20,7 +20,7 @@
 
 use crate::common::time::Clock;
 use crate::math::cordic::CordicTrig;
-use crate::traits::{BlobStorage, BootloaderHandoff, ConfigStorage, HardwareUid, Watchdog};
+use crate::traits::{BlobStorage, ConfigStorage, HardwareUid, Watchdog};
 
 /// Composite board-level service bundle driving `bareFOC` runners.
 ///
@@ -38,8 +38,6 @@ pub trait FocPlatform: Sized {
     type ConfigStorage: ConfigStorage;
     /// Persistence for variable-length kinematics / calibration blobs.
     type BlobStorage: BlobStorage;
-    /// BareBoot handoff controller (may be a no-op on platforms without BareBoot).
-    type Bootloader: BootloaderHandoff;
     /// Factory-programmed 12-byte hardware unique ID.
     type Uid: HardwareUid;
     /// Trigonometric backend (software `libm` or hardware CORDIC).
@@ -72,10 +70,6 @@ pub trait FocPlatform: Sized {
     /// Mutably borrow the blob storage.
     fn blob_storage_mut(&mut self) -> &mut Self::BlobStorage;
 
-    /// Borrow the bootloader handoff controller.
-    fn bootloader(&self) -> &Self::Bootloader;
-    /// Mutably borrow the bootloader handoff controller.
-    fn bootloader_mut(&mut self) -> &mut Self::Bootloader;
 
     /// Borrow the hardware UID.
     fn uid(&self) -> &Self::Uid;
@@ -105,7 +99,6 @@ pub trait FocPlatform: Sized {
         Self::Watchdog,
         Self::ConfigStorage,
         Self::BlobStorage,
-        Self::Bootloader,
         Self::Uid,
         Self::Trig,
         Self::Bus,
@@ -131,13 +124,6 @@ mod tests {
         fn init(&mut self, _timeout_ms: u32) {}
         fn feed(&mut self) {}
         fn clear_boot_guard(&mut self) {}
-    }
-
-    struct NoBoot;
-    impl BootloaderHandoff for NoBoot {
-        fn enter_bootloader(&mut self) -> ! {
-            loop {}
-        }
     }
 
     struct TestUid;
@@ -183,7 +169,6 @@ mod tests {
         wdg: TestWatchdog,
         config: TestConfigStorage,
         blobs: TestBlobStorage,
-        boot: NoBoot,
         uid: TestUid,
         trig: crate::math::cordic::SoftwareCordic,
         bus: u8,
@@ -194,7 +179,6 @@ mod tests {
         type Watchdog = TestWatchdog;
         type ConfigStorage = TestConfigStorage;
         type BlobStorage = TestBlobStorage;
-        type Bootloader = NoBoot;
         type Uid = TestUid;
         type Trig = crate::math::cordic::SoftwareCordic;
         type Bus = u8;
@@ -225,12 +209,6 @@ mod tests {
         fn blob_storage_mut(&mut self) -> &mut Self::BlobStorage {
             &mut self.blobs
         }
-        fn bootloader(&self) -> &Self::Bootloader {
-            &self.boot
-        }
-        fn bootloader_mut(&mut self) -> &mut Self::Bootloader {
-            &mut self.boot
-        }
         fn uid(&self) -> &Self::Uid {
             &self.uid
         }
@@ -247,7 +225,6 @@ mod tests {
             Self::Watchdog,
             Self::ConfigStorage,
             Self::BlobStorage,
-            Self::Bootloader,
             Self::Uid,
             Self::Trig,
             Self::Bus,
@@ -257,7 +234,6 @@ mod tests {
                 self.wdg,
                 self.config,
                 self.blobs,
-                self.boot,
                 self.uid,
                 self.trig,
                 self.bus,
@@ -272,8 +248,7 @@ mod tests {
             wdg: TestWatchdog,
             config: TestConfigStorage,
             blobs: TestBlobStorage,
-            boot: NoBoot,
-            uid: TestUid,
+                uid: TestUid,
             trig: crate::math::cordic::SoftwareCordic,
             bus: 7,
         };
@@ -283,7 +258,7 @@ mod tests {
         assert_eq!(p.uid().uid_len(), 12);
         assert!(p.vbus_adc().is_none());
         assert!(p.temp_sensor().is_none());
-        let (_c, _w, _cs, _bs, _b, _u, _t, bus) = p.into_parts();
+        let (_c, _w, _cs, _bs, _u, _t, bus) = p.into_parts();
         assert_eq!(bus, 7);
     }
 }
