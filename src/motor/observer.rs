@@ -5,7 +5,7 @@
 //! `SpaceVectorPWM` / `Trapezoid_120` modulation in `#![no_std]` `f32` using `libm`.
 
 use crate::math::{normalize_angle, _2PI, _PI};
-use crate::motor::sensorless::BemfZeroCrossDetector;
+use crate::motor::sensorless::{BemfStepEvent, BemfZeroCrossDetector};
 
 /// Output of a [`RotorEstimator::update`] tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +20,35 @@ pub struct EstimatorOutput {
     pub u_dq_injection: (f32, f32),
     /// Requested Flux-Intensifying (`FI`) $d$-axis bias current in Amps (`>= 0.0`).
     pub fi_id_bias: f32,
+}
+
+/// Diagnostic state of the [`ActiveFluxOrtegaObserver`] lock decision.
+///
+/// Exposes the terms of
+/// `lock_confidence = mag_confidence * vel_confidence` so a bench can
+/// identify which factor prevents handover without instrumenting the hot loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OrtegaDiagnostics {
+    /// Active-flux vector $\psi_{a\alpha,\beta}$ in Weber.
+    pub active_flux_wb: (f32, f32),
+    /// Active-flux magnitude $|\psi_a|$ in Weber.
+    pub active_flux_magnitude_wb: f32,
+    /// Full flux estimate $\psi_{\alpha,\beta}$ in Weber.
+    pub flux_wb: (f32, f32),
+    /// Flux-magnitude confidence factor in `[0.0, 1.0]`.
+    pub mag_confidence: f32,
+    /// Velocity confidence factor in `[0.0, 1.0]`.
+    pub vel_confidence: f32,
+    /// Voltage-model residual $\|u_{ab} - \hat u_{ab}\|$ in Volts.
+    pub voltage_residual_v: f32,
+    /// BEMF zero-crossing sector-center electrical angle in radians (Layer 2).
+    pub bemf_sector_angle_rad: f32,
+    /// Confirmed BEMF zero-crossing count since reset.
+    pub bemf_zc_count: u32,
+    /// $\operatorname{wrap}(\hat\theta_e - \theta_{bemf})$ in radians.
+    pub bemf_angle_error_rad: f32,
+    /// `true` when BEMF zero-crossings are present and agree with $\hat\theta_e$.
+    pub bemf_gate_ok: bool,
 }
 
 /// Unified `#![no_std]`, zero-allocation rotor state estimator trait.
@@ -160,6 +189,10 @@ pub struct OrtegaConfig {
     pub gamma: f32,
     /// Active DC-offset integrator rejection gain.
     pub dc_offset_gain: f32,
+    /// Minimum $|\hat\omega_e|$ (rad/s) for DC-offset and `R_s` adaptation.
+    /// Below this the PM flux is a near-stationary DC vector that the
+    /// integrators would otherwise consume.
+    pub dc_min_omega_rad_s: f32,
     /// DQ PLL proportional gain.
     pub pll_kp: f32,
     /// DQ PLL integral gain.
@@ -190,6 +223,32 @@ pub struct OrtegaConfig {
     pub stall_residual_v: f32,
     /// Sustained residual duration in seconds required to latch the stall flag.
     pub stall_hold_s: f32,
+    /// Enable BEMF zero-crossing cross-check of the flux observer (Layer 2).
+    pub bemf_crosscheck_enabled: bool,
+    /// Feed `step_bemf()` inside the SVPWM `I/f` path. **Invalid by
+    /// construction** (no floating phase); default `false`. Kept only for
+    /// bench A/B testing; use `Trapezoid_120` + `PHASE_OFF` for real BEMF ZC.
+    pub bemf_svpwm_enabled: bool,
+    /// Maximum $|\operatorname{wrap}(\hat\theta_e - \theta_{bemf})|$ for handoff (rad).
+    pub bemf_gate_max_angle_error_rad: f32,
+    /// Minimum confirmed BEMF zero-crossings before handoff is allowed.
+    pub bemf_gate_min_zc_count: u32,
+    /// BEMF zero-crossing detector configuration (blanking, hysteresis, timing).
+    pub bemf: crate::motor::sensorless::BemfConfig,
+    /// Layer 3: confidence-weighted BEMF angle-correction gain (0 disables).
+    pub bemf_pll_gain: f32,
+    /// Electrical velocity (rad/s) below which the BEMF correction weight is 0.
+    pub bemf_pll_min_vel: f32,
+    /// Electrical velocity (rad/s) at which the BEMF correction weight is full.
+    pub bemf_pll_full_vel: f32,
+    /// Confirmed BEMF zero-crossings for full BEMF correction weight.
+    pub bemf_pll_min_zc_count: u32,
+    /// Maximum per-tick BEMF angle correction (rad) to bound transients.
+    pub bemf_pll_max_step_rad: f32,
+    /// Layer 3b: offset-free BEMF velocity-fusion gain (0 disables). When > 0
+    /// the sector-center angle pull is skipped and $\hat\omega_e$ is blended
+    /// toward the BEMF commutation-interval velocity instead.
+    pub bemf_vel_fusion_gain: f32,
 }
 
 impl Default for OrtegaConfig {
@@ -200,7 +259,8 @@ impl Default for OrtegaConfig {
             lambda_m_wb: 0.0025,
             v_dead_v: 0.0,
             gamma: 200_000.0,
-            dc_offset_gain: 5.0,
+            dc_offset_gain: 1.5,
+            dc_min_omega_rad_s: 30.0,
             pll_kp: 200.0,
             pll_ki: 8_000.0,
             min_lock_elec_vel_rad_s: 60.0,
@@ -216,6 +276,17 @@ impl Default for OrtegaConfig {
             ph_feed_tau_s: 0.0,
             stall_residual_v: 0.75,
             stall_hold_s: 0.001,
+            bemf_crosscheck_enabled: false,
+            bemf_svpwm_enabled: false,
+            bemf_gate_max_angle_error_rad: 0.6,
+            bemf_gate_min_zc_count: 2,
+            bemf: crate::motor::sensorless::BemfConfig::default(),
+            bemf_pll_gain: 0.0,
+            bemf_pll_min_vel: 20.0,
+            bemf_pll_full_vel: 100.0,
+            bemf_pll_min_zc_count: 4,
+            bemf_pll_max_step_rad: 0.02,
+            bemf_vel_fusion_gain: 0.0,
         }
     }
 }
@@ -227,7 +298,7 @@ impl Default for OrtegaConfig {
 /// so heavy $I_q$ saturation does not bias the estimated rotor angle.
 #[derive(Debug, Clone)]
 pub struct ActiveFluxOrtegaObserver {
-    config: OrtegaConfig,
+    pub config: OrtegaConfig,
     psi_alpha: f32,
     psi_beta: f32,
     dc_alpha: f32,
@@ -242,6 +313,12 @@ pub struct ActiveFluxOrtegaObserver {
     psi_model_alpha: f32,
     psi_model_beta: f32,
     ph_ab_prev: (f32, f32),
+    diag: OrtegaDiagnostics,
+    bemf_det: Option<BemfZeroCrossDetector>,
+    bemf_sector_angle_rad: f32,
+    bemf_zc_count: u32,
+    bemf_angle_error_rad: f32,
+    bemf_gate_ok: bool,
 }
 
 impl ActiveFluxOrtegaObserver {
@@ -263,6 +340,12 @@ impl ActiveFluxOrtegaObserver {
             psi_model_alpha: config.lambda_m_wb,
             psi_model_beta: 0.0,
             ph_ab_prev: (0.0, 0.0),
+            diag: OrtegaDiagnostics::default(),
+            bemf_det: None,
+            bemf_sector_angle_rad: 0.0,
+            bemf_zc_count: 0,
+            bemf_angle_error_rad: 0.0,
+            bemf_gate_ok: false,
         }
     }
 
@@ -270,6 +353,57 @@ impl ActiveFluxOrtegaObserver {
     #[inline]
     pub fn config(&self) -> &OrtegaConfig {
         &self.config
+    }
+
+    /// Returns the latest lock-decision diagnostics.
+    #[inline]
+    pub fn diagnostics(&self) -> OrtegaDiagnostics {
+        let mut d = self.diag;
+        d.bemf_sector_angle_rad = self.bemf_sector_angle_rad;
+        d.bemf_zc_count = self.bemf_zc_count;
+        d.bemf_angle_error_rad = self.bemf_angle_error_rad;
+        d.bemf_gate_ok = self.bemf_gate_ok;
+        d
+    }
+
+    /// Returns `true` when the BEMF cross-check permits closed-loop handoff.
+    ///
+    /// Always `true` when [`OrtegaConfig::bemf_crosscheck_enabled`] is `false`.
+    #[inline]
+    pub fn bemf_gate_ok(&self) -> bool {
+        if !self.config.bemf_crosscheck_enabled {
+            return true;
+        }
+        self.bemf_gate_ok
+    }
+
+    /// Feeds one BEMF sample `(floating_phase_v, common_v, i_float_a)` into the
+    /// zero-crossing cross-check and updates the BEMF diagnostics.
+    ///
+    /// No-op when [`OrtegaConfig::bemf_crosscheck_enabled`] is `false`. The
+    /// detector is created lazily on first use so the observer stays
+    /// allocation-free and zero-cost when the cross-check is disabled.
+    pub fn step_bemf(&mut self, now_us: u64, phase_v: f32, common_v: f32, i_float_a: f32) {
+        if !self.config.bemf_crosscheck_enabled {
+            return;
+        }
+        let det = self
+            .bemf_det
+            .get_or_insert_with(|| BemfZeroCrossDetector::new(self.config.bemf));
+        let _event: BemfStepEvent =
+            det.update_sample_with_current(now_us, Some((phase_v, common_v)), Some(i_float_a));
+        let sector_angle = det.sector_electrical_angle();
+        let mut err = self.theta_hat - sector_angle;
+        if err > _PI {
+            err -= _2PI;
+        } else if err < -_PI {
+            err += _2PI;
+        }
+        self.bemf_sector_angle_rad = sector_angle;
+        self.bemf_zc_count = det.zc_count();
+        self.bemf_angle_error_rad = err;
+        self.bemf_gate_ok = det.zc_count() >= self.config.bemf_gate_min_zc_count
+            && libm::fabsf(err) <= self.config.bemf_gate_max_angle_error_rad;
     }
 
     /// Updates $R_{eff}$ at runtime (e.g., for thermal resistance scaling).
@@ -400,8 +534,11 @@ impl RotorEstimator for ActiveFluxOrtegaObserver {
         let r_live = self.live_r_eff();
 
         // Bounded online stator-resistance adaptation from the active-power
-        // residual P_meas - R_hat * |i|^2.
-        if self.config.rs_adapt_enabled {
+        // residual P_meas - R_hat * |i|^2. Gated off at low speed where the
+        // residual is dominated by V_dead error and would wind r_s_hat to a bound.
+        if self.config.rs_adapt_enabled
+            && libm::fabsf(self.omega_hat) >= self.config.dc_min_omega_rad_s
+        {
             let i_sq = ia * ia + ib * ib;
             if i_sq > 0.01 {
                 let p_err = (ua * ia + ub * ib) - self.rs_hat * i_sq;
@@ -439,9 +576,20 @@ impl RotorEstimator for ActiveFluxOrtegaObserver {
         self.psi_beta += d_psi_beta * dt;
 
         // Active DC-offset rejection tracks slow flux asymmetry.
-        let dc_k = self.config.dc_offset_gain * dt;
-        self.dc_alpha += dc_k * (self.psi_alpha - self.config.l_q_h * ia - psi_a_alpha);
-        self.dc_beta += dc_k * (self.psi_beta - self.config.l_q_h * ib - psi_a_beta);
+        // Active DC-offset rejection: track the slow voltage-model residual
+        // (u - v_dead - R*i - dc), not (psi - Lq*i - psi_a) which is identically
+        // zero. Gated by speed so the near-stationary PM flux at standstill is
+        // not consumed; below the threshold the integrator decays instead.
+        let dc_res_a = (ua - v_dead_a) - r_adapt * ia - self.dc_alpha;
+        let dc_res_b = (ub - v_dead_b) - r_adapt * ib - self.dc_beta;
+        if libm::fabsf(self.omega_hat) >= self.config.dc_min_omega_rad_s {
+            let dc_k = self.config.dc_offset_gain * dt;
+            self.dc_alpha += dc_k * dc_res_a;
+            self.dc_beta += dc_k * dc_res_b;
+        } else {
+            self.dc_alpha *= 0.99;
+            self.dc_beta *= 0.99;
+        }
 
         let act_alpha = self.psi_alpha - self.config.l_q_h * ia;
         let act_beta = self.psi_beta - self.config.l_q_h * ib;
@@ -458,6 +606,50 @@ impl RotorEstimator for ActiveFluxOrtegaObserver {
         self.theta_hat = normalize_angle(
             self.theta_hat + (self.omega_hat + self.config.pll_kp * phase_err) * dt,
         );
+
+        // Layer 3: bounded, confidence-weighted BEMF fusion. The weight rises
+        // with electrical speed and confirmed zero-crossings, so it is ~0 at
+        // standstill (BEMF unobservable) and grows where the flux model is
+        // weakest. Two offset-free/offset-bounded modes:
+        //   - velocity fusion (bemf_vel_fusion_gain > 0): blend omega_hat
+        //     toward the BEMF commutation-interval velocity (no sector offset);
+        //   - angle pull (bemf_pll_gain > 0): bounded pull toward the sector
+        //     center (60 deg quantized, needs offset calibration).
+        if self.config.bemf_crosscheck_enabled && self.bemf_zc_count > 0 {
+            let vel_span = (self.config.bemf_pll_full_vel - self.config.bemf_pll_min_vel).max(1.0);
+            let vel_w = ((libm::fabsf(self.omega_hat) - self.config.bemf_pll_min_vel) / vel_span)
+                .clamp(0.0, 1.0);
+            let zc_w = (self.bemf_zc_count as f32
+                / self.config.bemf_pll_min_zc_count.max(1) as f32)
+                .clamp(0.0, 1.0);
+            let w = vel_w * zc_w;
+
+            if self.config.bemf_vel_fusion_gain > 0.0 {
+                if let Some(det) = self.bemf_det.as_ref() {
+                    let interval_s = det.commutation_interval_us() * 1.0e-6;
+                    if interval_s > 1.0e-6 {
+                        let dir = if det.is_forward() { 1.0 } else { -1.0 };
+                        let bemf_vel = (_PI / 3.0) / interval_s * dir;
+                        let gain = self.config.bemf_vel_fusion_gain * w;
+                        self.omega_hat = (1.0 - gain) * self.omega_hat + gain * bemf_vel;
+                        self.theta_hat = normalize_angle(self.theta_hat + self.omega_hat * dt);
+                    }
+                }
+            } else if self.config.bemf_pll_gain > 0.0 {
+                let w = self.config.bemf_pll_gain * w;
+                let mut berr = self.bemf_sector_angle_rad - self.theta_hat;
+                if berr > _PI {
+                    berr -= _2PI;
+                } else if berr < -_PI {
+                    berr += _2PI;
+                }
+                let step = (w * berr).clamp(
+                    -self.config.bemf_pll_max_step_rad,
+                    self.config.bemf_pll_max_step_rad,
+                );
+                self.theta_hat = normalize_angle(self.theta_hat + step);
+            }
+        }
 
         // Voltage-model residual ||u_ab - u_hat_ab||: rebuild the terminal
         // voltage the flux model predicts and compare it against the measured
@@ -487,6 +679,16 @@ impl RotorEstimator for ActiveFluxOrtegaObserver {
             / self.config.min_lock_elec_vel_rad_s.max(1.0))
         .clamp(0.0, 1.0);
 
+        self.diag = OrtegaDiagnostics {
+            active_flux_wb: (act_alpha, act_beta),
+            active_flux_magnitude_wb: act_mag,
+            flux_wb: (self.psi_alpha, self.psi_beta),
+            mag_confidence: mag_conf,
+            vel_confidence: vel_conf,
+            voltage_residual_v: self.residual_raw,
+            ..OrtegaDiagnostics::default()
+        };
+
         EstimatorOutput {
             electrical_angle: self.theta_hat,
             electrical_velocity: self.omega_hat,
@@ -512,6 +714,14 @@ impl RotorEstimator for ActiveFluxOrtegaObserver {
         self.psi_model_alpha = self.psi_alpha;
         self.psi_model_beta = self.psi_beta;
         self.ph_ab_prev = (0.0, 0.0);
+        self.diag = OrtegaDiagnostics::default();
+        self.bemf_sector_angle_rad = 0.0;
+        self.bemf_zc_count = 0;
+        self.bemf_angle_error_rad = 0.0;
+        self.bemf_gate_ok = false;
+        if let Some(det) = self.bemf_det.as_mut() {
+            det.reset(0, true, 0, self.config.bemf.initial_commutation_interval_us);
+        }
     }
 }
 
@@ -829,6 +1039,220 @@ mod tests {
     }
 
     #[test]
+    fn ortega_diagnostics_expose_lock_factors() {
+        let cfg = OrtegaConfig {
+            r_eff_ohm: 0.55,
+            l_q_h: 120e-6,
+            lambda_m_wb: 0.0025,
+            v_dead_v: 0.0,
+            gamma: 200_000.0,
+            dc_offset_gain: 2.0,
+            pll_kp: 250.0,
+            pll_ki: 12_000.0,
+            min_lock_elec_vel_rad_s: 50.0,
+            ..Default::default()
+        };
+        let mut obs = ActiveFluxOrtegaObserver::new(cfg);
+        obs.reset(0.0, 0.0);
+
+        let dt = 1.0 / 25_000.0;
+        let omega_true = 400.0_f32;
+        let mut theta_true = 0.0_f32;
+        let mut out = obs.update((0.0, 0.0), (0.0, 0.0), 12.0, dt);
+        for _ in 0..3_750 {
+            theta_true = normalize_angle(theta_true + omega_true * dt);
+            let s = libm::sinf(theta_true);
+            let c = libm::cosf(theta_true);
+            let ia = -1.0 * s;
+            let ib = 1.0 * c;
+            let ua = cfg.r_eff_ohm * ia - omega_true * (cfg.lambda_m_wb * s + cfg.l_q_h * c);
+            let ub = cfg.r_eff_ohm * ib + omega_true * (cfg.lambda_m_wb * c - cfg.l_q_h * s);
+            out = obs.update((ua, ub), (ia, ib), 12.0, dt);
+        }
+
+        let d = obs.diagnostics();
+        assert!(
+            libm::fabsf(d.mag_confidence * d.vel_confidence - out.lock_confidence) < 1e-6,
+            "diagnostic factors must reproduce lock_confidence"
+        );
+        assert!(d.active_flux_magnitude_wb > 0.0);
+        assert!(d.active_flux_magnitude_wb.is_finite());
+        assert!(d.voltage_residual_v >= 0.0);
+        assert!((d.mag_confidence - 1.0).abs() <= 1.0);
+        assert!((d.vel_confidence - 1.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn ortega_bemf_crosscheck_gates_handoff() {
+        let mut cfg = OrtegaConfig {
+            bemf_crosscheck_enabled: true,
+            bemf_gate_min_zc_count: 1,
+            bemf_gate_max_angle_error_rad: 0.6,
+            bemf: crate::motor::sensorless::BemfConfig {
+                filter_samples: 3,
+                min_blanking_us: 0,
+                blanking_fraction: 0.0,
+                hysteresis_v: 0.02,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Keep the flux observer from moving the angle during this mechanism test.
+        cfg.pll_kp = 0.0;
+        cfg.pll_ki = 0.0;
+        cfg.gamma = 0.0;
+        let mut obs = ActiveFluxOrtegaObserver::new(cfg);
+
+        // Disabled cross-check always permits handoff.
+        assert!(ActiveFluxOrtegaObserver::new(OrtegaConfig::default()).bemf_gate_ok());
+
+        // Enabled but no BEMF yet: gate closed.
+        obs.reset(0.0, 0.0);
+        assert!(!obs.bemf_gate_ok());
+        assert_eq!(obs.diagnostics().bemf_zc_count, 0);
+
+        // Sector 0 (forward) expects a falling edge; feed a value below -hyst.
+        // After `filter_samples` matches the detector confirms one zero-crossing.
+        let mut now = 1_000u64;
+        for _ in 0..3 {
+            obs.step_bemf(now, -1.0, 0.0, 0.0);
+            now += 1_000;
+        }
+        let d = obs.diagnostics();
+        assert!(d.bemf_zc_count >= 1, "zc_count = {}", d.bemf_zc_count);
+        assert!(d.bemf_angle_error_rad.abs() <= 0.6);
+        assert!(obs.bemf_gate_ok(), "gate must open after a confirmed ZC");
+
+        // A wrong-edge sample stream must not open the gate.
+        let mut obs2 = ActiveFluxOrtegaObserver::new(cfg);
+        obs2.reset(0.0, 0.0);
+        now = 1_000;
+        for _ in 0..6 {
+            obs2.step_bemf(now, 1.0, 0.0, 0.0); // rising: wrong edge for sector 0
+            now += 1_000;
+        }
+        assert_eq!(obs2.diagnostics().bemf_zc_count, 0);
+        assert!(!obs2.bemf_gate_ok());
+    }
+
+    #[test]
+    fn ortega_bemf_pll_correction_pulls_angle() {
+        let cfg = OrtegaConfig {
+            bemf_crosscheck_enabled: true,
+            bemf_pll_gain: 0.5,
+            bemf_pll_min_vel: -1.0,
+            bemf_pll_full_vel: 0.0,
+            bemf_pll_min_zc_count: 1,
+            bemf_pll_max_step_rad: 0.05,
+            bemf: crate::motor::sensorless::BemfConfig {
+                filter_samples: 3,
+                min_blanking_us: 0,
+                blanking_fraction: 0.0,
+                hysteresis_v: 0.02,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Isolate the BEMF correction: no flux PLL, no nonlinear magnitude pull.
+        let mut obs = ActiveFluxOrtegaObserver::new(OrtegaConfig {
+            pll_kp: 0.0,
+            pll_ki: 0.0,
+            gamma: 0.0,
+            ..cfg
+        });
+        obs.reset(1.0, 0.0); // theta_hat = 1.0 rad, omega_hat = 0
+        let mut now = 1_000u64;
+        for _ in 0..3 {
+            obs.step_bemf(now, -1.0, 0.0, 0.0); // sector 0, falling edge
+            now += 1_000;
+        }
+        assert!(obs.diagnostics().bemf_zc_count >= 1);
+        let before = obs.theta_hat;
+        let _ = obs.update((0.0, 0.0), (0.0, 0.0), 12.0, 0.001);
+        let after = obs.theta_hat;
+        assert!(
+            after < before,
+            "BEMF correction must pull theta toward sector 0: {before} -> {after}"
+        );
+
+        // With the gain disabled the angle must not move.
+        let mut obs2 = ActiveFluxOrtegaObserver::new(OrtegaConfig {
+            pll_kp: 0.0,
+            pll_ki: 0.0,
+            gamma: 0.0,
+            bemf_pll_gain: 0.0,
+            ..cfg
+        });
+        obs2.reset(1.0, 0.0);
+        now = 1_000;
+        for _ in 0..3 {
+            obs2.step_bemf(now, -1.0, 0.0, 0.0);
+            now += 1_000;
+        }
+        let b = obs2.theta_hat;
+        let _ = obs2.update((0.0, 0.0), (0.0, 0.0), 12.0, 0.001);
+        assert!((obs2.theta_hat - b).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ortega_bemf_velocity_fusion_corrects_omega() {
+        let cfg = OrtegaConfig {
+            bemf_crosscheck_enabled: true,
+            bemf_vel_fusion_gain: 0.5,
+            bemf_pll_min_vel: -1.0,
+            bemf_pll_full_vel: 0.0,
+            bemf_pll_min_zc_count: 1,
+            bemf: crate::motor::sensorless::BemfConfig {
+                filter_samples: 3,
+                min_blanking_us: 0,
+                blanking_fraction: 0.0,
+                hysteresis_v: 0.02,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut obs = ActiveFluxOrtegaObserver::new(OrtegaConfig {
+            pll_kp: 0.0,
+            pll_ki: 0.0,
+            gamma: 0.0,
+            ..cfg
+        });
+        obs.reset(0.0, 0.0);
+        let mut now = 1_000u64;
+        for _ in 0..3 {
+            obs.step_bemf(now, -1.0, 0.0, 0.0); // sector 0, falling edge
+            now += 1_000;
+        }
+        assert!(obs.diagnostics().bemf_zc_count >= 1);
+        let before = obs.omega_hat;
+        let _ = obs.update((0.0, 0.0), (0.0, 0.0), 12.0, 0.001);
+        assert!(
+            libm::fabsf(obs.omega_hat - before) > 1.0,
+            "velocity fusion must move omega: {before} -> {}",
+            obs.omega_hat
+        );
+
+        // Disabled fusion leaves omega untouched (apart from the flux PLL, which
+        // is zeroed here).
+        let mut obs2 = ActiveFluxOrtegaObserver::new(OrtegaConfig {
+            pll_kp: 0.0,
+            pll_ki: 0.0,
+            gamma: 0.0,
+            bemf_vel_fusion_gain: 0.0,
+            ..cfg
+        });
+        obs2.reset(0.0, 0.0);
+        now = 1_000;
+        for _ in 0..3 {
+            obs2.step_bemf(now, -1.0, 0.0, 0.0);
+            now += 1_000;
+        }
+        let b = obs2.omega_hat;
+        let _ = obs2.update((0.0, 0.0), (0.0, 0.0), 12.0, 0.001);
+        assert!((obs2.omega_hat - b).abs() < 1e-6);
+    }
+
+    #[test]
     fn hybrid_hfi_resolves_polarity_and_blends_to_ortega() {
         let mut cfg = HfiConfig::default();
         cfg.polarity_pulse_ticks = 10;
@@ -893,6 +1317,7 @@ mod tests {
             rs_min_ohm: 0.10,
             rs_max_ohm: 0.90,
             stall_residual_v: 100.0,
+            dc_min_omega_rad_s: 0.0, // exercise adaptation at standstill in this unit test
             ..Default::default()
         };
         let mut obs = ActiveFluxOrtegaObserver::new(cfg);

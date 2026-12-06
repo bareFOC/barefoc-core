@@ -97,6 +97,8 @@ pub struct JointTelemetry {
     pub pid_i: f32,
     /// Outer position loop derivative gain.
     pub pid_d: f32,
+    /// Maximum joint target slew rate in rad/s (`<= 0.0` disables slew limiting).
+    pub max_vel: f32,
     /// Joint bus address (0-127).
     pub addr: u8,
     /// Joint name UTF-8 bytes null-padded (15 bytes).
@@ -114,6 +116,7 @@ impl Default for JointTelemetry {
             pid_p: 20.0,
             pid_i: 0.0,
             pid_d: 0.0,
+            max_vel: 0.0,
             addr: 0,
             name: [0u8; 15],
         }
@@ -210,6 +213,13 @@ pub struct ActuatorAssembly<const M: usize = 4, const S: usize = 4> {
     pub diff_matrix: [[f32; 2]; 2],
     /// Per-joint flag indicating direct 2-DOF joint-sensor feedback is active.
     direct_joint_feedback: [bool; M],
+    /// Joint position error deadband (rad) inside which 2-DOF outer drive coasts.
+    pub joint_deadband: f32,
+    /// Coulomb stiction feedforward added to non-zero 2-DOF motor commands outside deadband.
+    pub stiction_ff: f32,
+    /// Internal slew-limited joint targets (rad) and previous timestamp (us).
+    slew_pos: [f32; M],
+    slew_ts: [u32; M],
 }
 
 impl<const M: usize, const S: usize> Default for ActuatorAssembly<M, S> {
@@ -239,6 +249,10 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             motion_cnt: 0,
             diff_matrix: [[0.5, 0.5], [0.5, -0.5]],
             direct_joint_feedback: [false; M],
+            joint_deadband: 0.0,
+            stiction_ff: 0.0,
+            slew_pos: [0.0; M],
+            slew_ts: [0; M],
         }
     }
 
@@ -600,10 +614,65 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             }
         }
 
-        let err_alpha = self.joints[j1_idx].target_pos - self.joints[j1_idx].present_pos;
-        let err_beta = self.joints[j2_idx].target_pos - self.joints[j2_idx].present_pos;
-
         let now = clock.now_us();
+        let slew_target = |slew_p: &mut f32, slew_t: &mut u32, tgt: f32, pres: f32, max_v: f32| -> f32 {
+            if max_v <= 0.0 {
+                *slew_p = tgt;
+                *slew_t = now;
+                return tgt;
+            }
+            if *slew_t == 0 {
+                *slew_p = pres;
+                *slew_t = now;
+                return *slew_p;
+            }
+            let dt = (now.wrapping_sub(*slew_t) as f32 * 1e-6).clamp(1e-4, 0.1);
+            *slew_t = now;
+            let max_step = max_v * dt;
+            let diff = tgt - *slew_p;
+            if diff > max_step {
+                *slew_p += max_step;
+            } else if diff < -max_step {
+                *slew_p -= max_step;
+            } else {
+                *slew_p = tgt;
+            }
+            *slew_p
+        };
+        let sp_alpha = slew_target(
+            &mut self.slew_pos[j1_idx],
+            &mut self.slew_ts[j1_idx],
+            self.joints[j1_idx].target_pos,
+            self.joints[j1_idx].present_pos,
+            self.joints[j1_idx].max_vel,
+        );
+        let sp_beta = slew_target(
+            &mut self.slew_pos[j2_idx],
+            &mut self.slew_ts[j2_idx],
+            self.joints[j2_idx].target_pos,
+            self.joints[j2_idx].present_pos,
+            self.joints[j2_idx].max_vel,
+        );
+        let err_alpha = sp_alpha - self.joints[j1_idx].present_pos;
+        let err_beta = sp_beta - self.joints[j2_idx].present_pos;
+
+        if self.joint_deadband > 0.0
+            && libm::fabsf(err_alpha) < self.joint_deadband
+            && libm::fabsf(err_beta) < self.joint_deadband
+            && libm::fabsf(self.joints[j1_idx].target_pos - self.joints[j1_idx].present_pos)
+                < self.joint_deadband
+            && libm::fabsf(self.joints[j2_idx].target_pos - self.joints[j2_idx].present_pos)
+                < self.joint_deadband
+        {
+            self.pid_states[j1_idx].reset();
+            self.pid_states[j2_idx].reset();
+            self.motors[m1_idx].target = 0.0;
+            self.motors[m2_idx].target = 0.0;
+            motors[m1_idx].move_motor(0.0, clock);
+            motors[m2_idx].move_motor(0.0, clock);
+            return;
+        }
+
         let v_alpha = self.pid_states[j1_idx].update(
             self.joints[j1_idx].pid_p,
             self.joints[j1_idx].pid_i,
@@ -640,6 +709,21 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
                 gear_r1 * v_alpha - gear_r2 * v_beta,
             )
         };
+
+        let ff = self.stiction_ff;
+        let apply_ff = |v: f32| -> f32 {
+            if ff > 0.0 && libm::fabsf(v) > 0.05 {
+                if v > 0.0 {
+                    v + ff
+                } else {
+                    v - ff
+                }
+            } else {
+                v
+            }
+        };
+        let v_m1 = apply_ff(v_m1);
+        let v_m2 = apply_ff(v_m2);
 
         let lim1 = {
             let l = motors[m1_idx].velocity_limit();

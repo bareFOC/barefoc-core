@@ -56,6 +56,12 @@ pub struct LowSideFocSampleData {
     pub i_ab: (f32, f32),
     /// Measured or inferred bus voltage $V_{bus}$ in Volts.
     pub v_bus: f32,
+    /// Scaled virtual-neutral `COMMON` voltage $V_{cm}$ in Volts (BEMF reference).
+    pub common_v: f32,
+    /// Scaled phase terminal voltages $[V_a, V_b, V_c]$ in Volts (BEMF source).
+    pub ph_v: [f32; 3],
+    /// Scaled floating-phase terminal voltage in Volts.
+    pub ph_float_v: f32,
 }
 
 /// Hardware-agnostic PWM-valley (`V0`) current + `Vbus` sampler trait (Option B1/B2).

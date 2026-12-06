@@ -1241,12 +1241,26 @@ pub struct UniversalSensorless {
     pub id_if_amps: f32,
     /// Torque $q$-axis current during `I/f` startup (Amps).
     pub iq_if_amps: f32,
+    /// Sign mapping mechanical velocity to the drive's electrical-angle
+    /// convention (`+1.0` or `-1.0`). A swapped phase pair or inverted
+    /// encoder direction makes positive mechanical rotation correspond to a
+    /// negative electrical ramp; set this from an alignment measurement.
+    pub direction_sign: f32,
     /// Electrical acceleration ramp rate (rad/s^2).
     pub ramp_accel_elec_rad_s2: f32,
     /// $d$-axis current loop integrator state.
     pub id_integ: f32,
     /// $q$-axis current loop integrator state.
     pub iq_integ: f32,
+    /// Soft-ramped $q$-axis current command (Amps); slews toward the target
+    /// at [`UniversalSensorless::iq_ramp_rate_a_s`] to avoid PI saturation
+    /// transients that can trip inverter over-current protection.
+    pub iq_cmd_ramped: f32,
+    /// $q$-axis command slew rate (A/s) for the `I/f` soft ramp.
+    pub iq_ramp_rate_a_s: f32,
+    /// Decaying $d$-axis voltage seed (Volts) applied in locked mode for
+    /// bumpless handover from stepped/voltage-mode drive; decays to 0.
+    pub ud_seed: f32,
     /// Closed-loop velocity PI integrator state.
     pub vel_integ: f32,
     /// `true` once Ortega observer lock has been acquired.
@@ -1278,9 +1292,13 @@ impl UniversalSensorless {
             align_ticks: 0,
             id_if_amps: 0.8,
             iq_if_amps: 1.2,
+            direction_sign: 1.0,
             ramp_accel_elec_rad_s2: 8.0,
             id_integ: 0.0,
             iq_integ: 0.0,
+            iq_cmd_ramped: 0.0,
+            iq_ramp_rate_a_s: 3.0,
+            ud_seed: 0.0,
             vel_integ: 0.0,
             locked: false,
             last_ud: 0.0,
@@ -1289,6 +1307,16 @@ impl UniversalSensorless {
             last_iq: 0.0,
             u_ab_applied: (0.0, 0.0),
         }
+    }
+
+    /// Sets the mechanical-to-electrical velocity direction sign.
+    ///
+    /// Call after an alignment measurement (e.g. applying an $\alpha$ then a
+    /// $\beta$ voltage vector and reading an absolute encoder) so that a
+    /// positive mechanical setpoint produces a positive rotor rotation even
+    /// when two motor phases are swapped or the encoder reads backwards.
+    pub fn set_direction_sign(&mut self, sign: f32) {
+        self.direction_sign = if sign >= 0.0 { 1.0 } else { -1.0 };
     }
 
     /// Resets all sensorless observers and open-loop ramp state.
@@ -1301,6 +1329,8 @@ impl UniversalSensorless {
         self.align_ticks = 6000;
         self.id_integ = 0.0;
         self.iq_integ = 0.0;
+        self.iq_cmd_ramped = 0.0;
+        self.ud_seed = 0.0;
         self.vel_integ = 0.0;
         self.locked = false;
         self.last_ud = 0.0;
@@ -1367,23 +1397,81 @@ impl UniversalSensorless {
         v_bus: f32,
         dt_s: f32,
     ) -> crate::motor::EstimatorOutput {
+        self.step_ortega_if_impl(
+            driver,
+            target_elec_vel,
+            v_phase_max,
+            i_ab,
+            v_bus,
+            dt_s,
+            None,
+        )
+    }
+
+    /// Like [`step_ortega_if`](Self::step_ortega_if) but feeds the observer the
+    /// **measured** terminal voltages `(ph_v, common_v)` instead of the commanded
+    /// `u_ab`, making `R_DS(on)`, dead-time, and rail sag invisible to the flux
+    /// model (Continuous Voltage-Feedback Ortega).
+    pub fn step_ortega_if_measured<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        target_elec_vel: f32,
+        v_phase_max: f32,
+        i_ab: (f32, f32),
+        v_bus: f32,
+        dt_s: f32,
+        measured_v: ([f32; 3], f32),
+    ) -> crate::motor::EstimatorOutput {
+        self.step_ortega_if_impl(
+            driver,
+            target_elec_vel,
+            v_phase_max,
+            i_ab,
+            v_bus,
+            dt_s,
+            Some(measured_v),
+        )
+    }
+
+    fn step_ortega_if_impl<D: BLDCDriver>(
+        &mut self,
+        driver: &mut D,
+        target_elec_vel: f32,
+        v_phase_max: f32,
+        i_ab: (f32, f32),
+        v_bus: f32,
+        dt_s: f32,
+        measured_v: Option<([f32; 3], f32)>,
+    ) -> crate::motor::EstimatorOutput {
         use crate::motor::RotorEstimator as _;
         if self.align_ticks > 0 {
             self.align_ticks -= 1;
             self.ol_vel = 0.0;
         } else {
+            // Map the mechanical setpoint into the drive's electrical-angle
+            // convention before ramping so swapped phases / reversed encoders
+            // still turn the rotor in the commanded direction.
+            let target = target_elec_vel * self.direction_sign;
             let accel = self.ramp_accel_elec_rad_s2 * dt_s;
-            let dv = (target_elec_vel - self.ol_vel).clamp(-accel, accel);
+            let dv = (target - self.ol_vel).clamp(-accel, accel);
             self.ol_vel += dv;
             self.ol_angle = normalize_angle(self.ol_angle + self.ol_vel * dt_s);
         }
 
-        let est = self.ortega.update(self.u_ab_applied, i_ab, v_bus, dt_s);
+        self.bemf_ctrl.v_bus = v_bus;
+        let est = match measured_v {
+            Some((ph_v, common_v)) => {
+                self.ortega
+                    .update_with_phase_voltages(ph_v, common_v, i_ab, v_bus, dt_s)
+            }
+            None => self.ortega.update(self.u_ab_applied, i_ab, v_bus, dt_s),
+        };
 
         if self.align_ticks == 0 {
             if !self.locked
                 && libm::fabsf(self.ol_vel) >= self.ortega.config().min_lock_elec_vel_rad_s
                 && est.lock_confidence > 0.55
+                && self.ortega.bemf_gate_ok()
             {
                 self.locked = true;
             } else if self.locked && est.lock_confidence < 0.15 {
@@ -1403,7 +1491,9 @@ impl UniversalSensorless {
             let (se, ce) = sincos(est.electrical_angle);
             self.last_id = ce * i_ab.0 + se * i_ab.1;
             self.last_iq = -se * i_ab.0 + ce * i_ab.1;
-            (est.electrical_angle, 0.0, uq)
+            let ud_cmd = self.ud_seed;
+            self.ud_seed *= (1.0 - 1.0 * dt_s).max(0.0);
+            (est.electrical_angle, ud_cmd, uq)
         } else {
             let (se_ol, ce_ol) = sincos(self.ol_angle);
             let id_meas = ce_ol * i_ab.0 + se_ol * i_ab.1;
@@ -1412,16 +1502,24 @@ impl UniversalSensorless {
             self.last_iq = iq_meas;
 
             let id_target = self.id_if_amps;
+            // Fold the I/f torque target back on rail droop (knee/cutoff) so a
+            // sagging 5 V rail cannot drive the breakaway current into brownout.
+            let iq_mag = self.iq_if_amps * self.bemf_ctrl.vbus_derate();
             let iq_target = if self.align_ticks > 0 {
                 0.0
-            } else if target_elec_vel >= 0.0 {
-                self.iq_if_amps
+            } else if target_elec_vel * self.direction_sign >= 0.0 {
+                iq_mag
             } else {
-                -self.iq_if_amps
+                -iq_mag
             };
+            // Soft-ramp the q command to avoid a saturation transient at
+            // breakaway (instant step + PI windup can spike phase current
+            // into inverter OCP / supply foldback).
+            let iq_step = self.iq_ramp_rate_a_s.max(0.1) * dt_s;
+            self.iq_cmd_ramped += (iq_target - self.iq_cmd_ramped).clamp(-iq_step, iq_step);
 
             let id_err = id_target - id_meas;
-            let iq_err = iq_target - iq_meas;
+            let iq_err = self.iq_cmd_ramped - iq_meas;
             self.id_integ =
                 (self.id_integ + 10.0 * id_err * dt_s).clamp(-v_phase_max, v_phase_max);
             self.iq_integ =
@@ -1802,5 +1900,70 @@ mod tests {
                 .uq;
         }
         assert!(last < 0.2 * at_handover, "uq {} -> {}", at_handover, last);
+    }
+
+    #[test]
+    fn ortega_if_direction_sign_maps_mechanical_setpoint() {
+        use crate::traits::driver::{FocDriverParams, FOCDriver};
+
+        struct DummyDriver(FocDriverParams);
+        impl FOCDriver for DummyDriver {
+            type Error = ();
+            fn init(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn enable(&mut self) {}
+            fn disable(&mut self) {}
+            fn driver_type(&self) -> crate::traits::driver::DriverType {
+                crate::traits::driver::DriverType::BLDC
+            }
+            fn params(&self) -> &FocDriverParams {
+                &self.0
+            }
+            fn params_mut(&mut self) -> &mut FocDriverParams {
+                &mut self.0
+            }
+        }
+        impl BLDCDriver for DummyDriver {
+            fn set_pwm(&mut self, _ua: f32, _ub: f32, _uc: f32) {}
+            fn set_phase_state(
+                &mut self,
+                _sa: PhaseState,
+                _sb: PhaseState,
+                _sc: PhaseState,
+            ) {
+            }
+        }
+
+        let mut sl = UniversalSensorless::new(
+            SensorlessConfig::default(),
+            crate::motor::OrtegaConfig::default(),
+            crate::motor::HfiConfig::default(),
+        );
+        sl.align_ticks = 0; // skip the alignment phase
+        sl.ramp_accel_elec_rad_s2 = 100.0;
+        sl.id_if_amps = 0.0;
+        sl.iq_if_amps = 0.0; // isolate the ramp from the current loops
+        let mut driver = DummyDriver(FocDriverParams::default());
+
+        // Inverted convention: a positive mechanical setpoint must ramp the
+        // electrical angle backwards (which turns the rotor forwards).
+        sl.set_direction_sign(-1.0);
+        for _ in 0..20 {
+            sl.step_ortega_if(&mut driver, 10.0, 2.0, (0.0, 0.0), 5.0, 0.001);
+        }
+        assert!(
+            sl.ol_vel < -0.1,
+            "inverted sign must ramp negative, got {}",
+            sl.ol_vel
+        );
+
+        // Normal convention restores a positive ramp.
+        sl.set_direction_sign(1.0);
+        sl.ol_vel = 0.0;
+        for _ in 0..20 {
+            sl.step_ortega_if(&mut driver, 10.0, 2.0, (0.0, 0.0), 5.0, 0.001);
+        }
+        assert!(sl.ol_vel > 0.1, "normal sign must ramp positive");
     }
 }
