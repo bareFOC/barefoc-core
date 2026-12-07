@@ -1410,6 +1410,92 @@ use super::*;
     }
 
     #[test]
+    fn test_adrc_factory_defaults_and_accessors() {
+        let mut table = ControlTable::new();
+        // Factory defaults: every joint PID + valid staged ADRC tuning.
+        for slot in 0..4 {
+            assert_eq!(table.outer_controller_mode(slot), OuterControllerMode::Pid);
+            assert_eq!(table.outer_controller_mode_raw(slot), OUTER_CONTROLLER_PID);
+            assert_eq!(
+                table.adrc_params(slot),
+                (
+                    DEFAULT_ADRC_OMEGA_C,
+                    DEFAULT_ADRC_OMEGA_O,
+                    DEFAULT_ADRC_B0,
+                    DEFAULT_ADRC_LIMIT
+                )
+            );
+        }
+        assert!(table.validate_config().is_ok());
+
+        // Round-trip staging on one joint; others untouched.
+        assert!(table.set_outer_controller_mode(2, OuterControllerMode::Adrc));
+        assert!(table.set_adrc_params(2, 25.0, 100.0, 4.0, 12.5));
+        assert_eq!(table.outer_controller_mode(2), OuterControllerMode::Adrc);
+        assert_eq!(table.adrc_params(2), (25.0, 100.0, 4.0, 12.5));
+        assert_eq!(table.adrc_b0(1), DEFAULT_ADRC_B0);
+
+        // Out-of-range slots are inert.
+        assert!(!table.set_adrc_params(4, 1.0, 1.0, 1.0, 1.0));
+        assert!(!table.set_outer_controller_mode(4, OuterControllerMode::Adrc));
+        assert_eq!(table.adrc_omega_c(4), 0.0);
+        assert_eq!(table.outer_controller_mode(4), OuterControllerMode::Pid);
+
+        // empty() zero-init: Pid everywhere (known discriminant), gains
+        // zeroed but inert until a joint selects ADRC → validates.
+        let empty = ControlTable::empty();
+        assert!(empty.validate_config().is_ok());
+    }
+
+    #[test]
+    fn test_adrc_transactional_validation_rejects_candidate() {
+        let mut table = ControlTable::new();
+
+        // Valid ADRC selection applies and bumps generation exactly once.
+        let mut candidate = table;
+        assert!(candidate.set_outer_controller_mode(1, OuterControllerMode::Adrc));
+        assert!(candidate.set_adrc_params(1, 20.0, 90.0, 2.0, 10.0));
+        assert_eq!(table.apply_config_candidate(&candidate), Ok(1));
+        assert_eq!(table.outer_controller_mode(1), OuterControllerMode::Adrc);
+        assert_eq!(table.adrc_params(1), (20.0, 90.0, 2.0, 10.0));
+        assert_eq!(table.config_generation(), 1);
+
+        // Each invalid ω/b0/limit shape rejects with generation unchanged.
+        for (oc, oo, b0, lim) in [
+            (0.0, 90.0, 2.0, 10.0),
+            (20.0, -1.0, 2.0, 10.0),
+            (20.0, 90.0, 0.0, 10.0),
+            (20.0, 90.0, f32::NAN, 10.0),
+            (20.0, 90.0, 2.0, -1.0),
+            (20.0, f32::INFINITY, 2.0, 10.0),
+        ] {
+            let mut bad = table;
+            assert!(bad.set_adrc_params(1, oc, oo, b0, lim));
+            assert_eq!(
+                table.apply_config_candidate(&bad),
+                Err(ApplyConfigError::InvalidAdrcParams { slot: 1 }),
+                "oc={oc} oo={oo} b0={b0} lim={lim} must reject"
+            );
+            assert_eq!(table.config_generation(), 1, "rejection must not bump generation");
+            assert_eq!(table.adrc_params(1), (20.0, 90.0, 2.0, 10.0));
+        }
+
+        // Unknown mode byte rejects as InvalidOuterControllerMode.
+        let mut bad_mode = table;
+        assert!(bad_mode.set_outer_controller_mode_raw(3, 7));
+        assert_eq!(
+            table.apply_config_candidate(&bad_mode),
+            Err(ApplyConfigError::InvalidOuterControllerMode { slot: 3, value: 7 })
+        );
+        assert_eq!(table.config_generation(), 1);
+
+        // Stale invalid gains on a PID joint are inert (not gated).
+        let mut pid_stale = table;
+        assert!(pid_stale.set_adrc_params(0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(pid_stale.validate_config(), Ok(()));
+    }
+
+    #[test]
     fn test_apply_config_reject_consumes_trigger_without_config_change() {
         let mut table = ControlTable::new();
         table.write_f32(REG_MIN_POSITION_LIMIT, 2.0);

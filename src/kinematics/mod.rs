@@ -33,7 +33,7 @@ pub use servo_state::{
     SharedServoState,
 };
 
-pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorChannel, MotorControl};
+pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorChannel, MotorControl, OuterController};
 #[cfg(feature = "kinematics-2dof")]
 pub use actuator::{Actuator2DOF, DualLoop2DOF, Joint2DOF};
 pub use assembly::{
@@ -405,6 +405,86 @@ mod tests {
         // Step FOC
         actuator.step_foc(&clock);
         assert_eq!(actuator.motor.loop_foc_count, 1);
+    }
+
+    #[test]
+    fn test_actuator_1dof_adrc_selection_matches_first_tick_law() {
+        let clock = MockClock::new();
+        let mut motor = MockMotor::new();
+        motor.velocity_limit = 1000.0;
+        let gear = LinearGear::new(1.0); // J = 1
+        let out_sensor = SimpleMockSensor::new(0.0);
+        let pid_pos = PIDController::new(
+            2.0,
+            0.0,
+            0.0,
+            crate::math::NOT_SET,
+            100.0,
+            crate::math::NOT_SET,
+            &clock,
+        );
+        let mut actuator = Actuator1DOF::new(motor, gear, out_sensor, pid_pos);
+        // Default is PID (behaviour-identical to pre-ADRC firmware).
+        assert_eq!(actuator.outer_controller, OuterController::Pid);
+
+        assert!(actuator.configure_adrc(15.0, 60.0, 1.0, crate::math::NOT_SET));
+        assert!(!actuator.configure_adrc(0.0, 60.0, 1.0, 10.0), "invalid tuning rejected");
+        assert_eq!(actuator.adrc.omega_c(), 15.0);
+        actuator.set_outer_controller(OuterController::Adrc, 0.0);
+
+        clock.advance(1000);
+        let v_cmd = actuator.step_outer(0.5, &clock);
+        // First ADRC tick (observer reset to meas=0): u = kp·0.5/b0 = 112.5.
+        assert!((v_cmd - 112.5).abs() < 1e-3, "v_cmd={v_cmd}");
+
+        // Switching back to PID restores the historical P path exactly.
+        actuator.set_outer_controller(OuterController::Pid, 0.0);
+        clock.advance(1000);
+        let v_pid = actuator.step_outer(0.5, &clock);
+        assert!((v_pid - 1.0).abs() < 1e-4, "v_pid={v_pid}");
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    #[test]
+    fn test_actuator_2dof_adrc_alpha_only_beta_stays_pid() {
+        let clock = MockClock::new();
+        let mut m1 = MockMotor::new();
+        let mut m2 = MockMotor::new();
+        m1.velocity_limit = 1000.0;
+        m2.velocity_limit = 1000.0;
+        let diff = CoupledDifferential::symmetric(1.0);
+        let sensor2d = MockSensor2D::new([0.0, 0.0]);
+        let pid_a = PIDController::new(
+            1.0,
+            0.0,
+            0.0,
+            crate::math::NOT_SET,
+            100.0,
+            crate::math::NOT_SET,
+            &clock,
+        );
+        let pid_b = PIDController::new(
+            1.0,
+            0.0,
+            0.0,
+            crate::math::NOT_SET,
+            100.0,
+            crate::math::NOT_SET,
+            &clock,
+        );
+        let mut act2 = Actuator2DOF::new(m1, m2, diff, sensor2d, pid_a, pid_b);
+        assert_eq!(act2.outer_controllers, [OuterController::Pid; 2]);
+
+        assert!(act2.configure_adrc_axis(0, 15.0, 60.0, 1.0, crate::math::NOT_SET));
+        act2.set_outer_controller_axis(0, OuterController::Adrc, [0.0, 0.0]);
+        assert_eq!(act2.outer_controllers[1], OuterController::Pid);
+
+        clock.advance(1000);
+        let v_cmds = act2.step_outer([1.0, 0.0], &clock);
+        // α ADRC first tick: uα = kp·1/b0 = 225; β PID: 0. R=1 inverse
+        // Jacobian maps [225, 0] → m1 = m2 = 225.
+        assert!((v_cmds[0] - 225.0).abs() < 1e-3, "v={v_cmds:?}");
+        assert!((v_cmds[1] - 225.0).abs() < 1e-3, "v={v_cmds:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -1238,6 +1318,55 @@ mod tests {
 
         // Joint 0 receives angle from sensor channel 2 (1.57)
         assert!((assembly.joint_angle(0) - 1.57).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_actuator_assembly_adrc_joint_and_pid_fallback() {
+        let clock = MockClock::new();
+        let mut assembly = ActuatorAssembly::<4, 4>::new().with_downsample(1);
+        let mut motors = [
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+            MockMotor::new(),
+        ];
+        for m in motors.iter_mut() {
+            m.velocity_limit = 1000.0;
+        }
+        let mut sensors = [
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+            SimpleMockSensor::new(0.0),
+        ];
+        // Joint 0 on ADRC (unlimited), the rest stay PID with P=1.
+        assembly.joints[0].outer_controller = OuterController::Adrc;
+        assembly.joints[0].adrc_omega_c = 15.0;
+        assembly.joints[0].adrc_omega_o = 60.0;
+        assembly.joints[0].adrc_b0 = 1.0;
+        assembly.joints[0].adrc_limit = 0.0;
+        for j in assembly.joints.iter_mut().skip(1) {
+            j.pid_p = 1.0;
+            j.gear_ratio = 1.0;
+        }
+        assembly.joints[0].gear_ratio = 1.0;
+        assembly.set_joint_target(0, 0.5);
+
+        clock.advance(1000);
+        assembly.step_all(&mut motors, &mut sensors, &clock);
+        // First ADRC tick after mode-entry reset: u = kp·0.5/b0 = 112.5.
+        assert!((motors[0].velocity - 112.5).abs() < 1e-3, "v0={}", motors[0].velocity);
+        assert_eq!(assembly.joints[0].outer_controller, OuterController::Adrc);
+        assert!(libm::fabsf(assembly.adrc_states[0].last_u_sat() - 112.5) < 1e-3);
+
+        // Back to PID: the historical JointPidState path, exactly.
+        assembly.joints[0].outer_controller = OuterController::Pid;
+        assembly.joints[0].pid_p = 2.0;
+        assembly.joints[0].pid_i = 0.0;
+        assembly.joints[0].pid_d = 0.0;
+        clock.advance(1000);
+        assembly.step_all(&mut motors, &mut sensors, &clock);
+        assert!((motors[0].velocity - 1.0).abs() < 1e-4, "v0={}", motors[0].velocity);
     }
 
     #[test]

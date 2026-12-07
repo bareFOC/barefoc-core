@@ -5,6 +5,7 @@
 //! hardware, no timing. See `PORTING_STATUS.md` Core Library table for
 //! the per-submodule status.
 
+pub mod adrc;
 pub mod defaults;
 pub mod filter;
 pub mod pid;

@@ -57,6 +57,16 @@ pub struct KinematicsConfig<const LUT_N: usize> {
     pub outer_pid_alpha: [f32; 5],
     /// Outer beta-axis PID `[P, I, D, limit, ramp]`.
     pub outer_pid_beta: [f32; 5],
+    /// Outer-controller selector for the alpha axis
+    /// (`0` = PID, `1` = ADRC; see `OuterControllerMode`).
+    pub outer_controller_alpha: u8,
+    /// Outer-controller selector for the beta axis (`0` = PID, `1` = ADRC).
+    pub outer_controller_beta: u8,
+    /// Alpha-axis ADRC tuning `[ωc, ωo, b0, limit]` (rad/s, rad/s, gain,
+    /// command units; `limit <= 0` = unlimited).
+    pub adrc_alpha: [f32; 4],
+    /// Beta-axis ADRC tuning `[ωc, ωo, b0, limit]`.
+    pub adrc_beta: [f32; 4],
     /// Whether the polar workspace boundary clamp is active.
     pub boundary_enabled: bool,
     /// Boot homing strategy (`0` = none, `1` = corner-at-boot).
@@ -103,6 +113,12 @@ impl<const LUT_N: usize> KinematicsConfig<LUT_N> {
             lut_table: [0.0; LUT_N],
             outer_pid_alpha: [20.0, 0.0, 0.0, 50.0, 0.0],
             outer_pid_beta: [20.0, 0.0, 0.0, 50.0, 0.0],
+            // PID outer loop by default (behaviour-identical to pre-ADRC
+            // firmware) with the conservative DEFAULT_ADRC_* tuning staged.
+            outer_controller_alpha: 0,
+            outer_controller_beta: 0,
+            adrc_alpha: [15.0, 60.0, 1.0, 50.0],
+            adrc_beta: [15.0, 60.0, 1.0, 50.0],
             boundary_enabled: false,
             homing_mode: 0,
             boundary_center: [0.0, 0.0],
@@ -160,6 +176,10 @@ mod tests {
         assert_eq!(cfg.gear_ratio, 1.0);
         assert_eq!(cfg.diff_matrix, [0.5, 0.5, 0.5, -0.5]);
         assert_eq!(cfg.outer_pid_alpha, [20.0, 0.0, 0.0, 50.0, 0.0]);
+        assert_eq!(cfg.outer_controller_alpha, 0);
+        assert_eq!(cfg.outer_controller_beta, 0);
+        assert_eq!(cfg.adrc_alpha, [15.0, 60.0, 1.0, 50.0]);
+        assert_eq!(cfg.adrc_beta, [15.0, 60.0, 1.0, 50.0]);
         assert!(!cfg.boundary_enabled);
         assert_eq!(cfg.boundary_margin, 0.02);
         assert_eq!(cfg.lut_table.len(), 16);
@@ -186,6 +206,10 @@ mod tests {
         cfg.lut_table[5] = 0.75;
         cfg.outer_pid_alpha = [1.0, 2.0, 3.0, 4.0, 5.0];
         cfg.outer_pid_beta = [6.0, 7.0, 8.0, 9.0, 10.0];
+        cfg.outer_controller_alpha = 1;
+        cfg.outer_controller_beta = 0;
+        cfg.adrc_alpha = [11.0, 44.0, 2.5, 30.0];
+        cfg.adrc_beta = [12.0, 48.0, 3.5, 40.0];
         cfg.boundary_enabled = true;
         cfg.homing_mode = 1;
         cfg.boundary_center = [0.25, -0.5];

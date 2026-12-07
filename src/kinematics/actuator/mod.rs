@@ -19,6 +19,52 @@ pub mod joint_1dof;
 pub mod joint_2dof;
 pub mod motor;
 
+/// Selectable outer (joint position) loop controller for cascaded
+/// actuators.
+///
+/// `Pid` is the historical default: when an actuator stays on `Pid` its
+/// behaviour is identical to the pre-ADRC firmware. `Adrc` routes the
+/// outer loop through [`AdrcController`](crate::common::adrc::AdrcController)
+/// (2nd-order LADRC with a 3-state ESO — see
+/// `openspec/changes/add-adrc-kinematics-controller/design.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OuterController {
+    /// Classic PID outer loop (default).
+    #[default]
+    Pid,
+    /// Linear ADRC outer loop with `u_sat` ESO anti-windup.
+    Adrc,
+}
+
+impl OuterController {
+    /// Convert from the wire/persistence representation
+    /// ([`OuterControllerMode`](crate::control_table::OuterControllerMode));
+    /// unknown modes decode to `Pid`.
+    pub fn from_mode(mode: crate::control_table::OuterControllerMode) -> Self {
+        match mode {
+            crate::control_table::OuterControllerMode::Pid => Self::Pid,
+            crate::control_table::OuterControllerMode::Adrc => Self::Adrc,
+        }
+    }
+
+    /// Convert to the wire/persistence representation.
+    pub fn mode(self) -> crate::control_table::OuterControllerMode {
+        match self {
+            Self::Pid => crate::control_table::OuterControllerMode::Pid,
+            Self::Adrc => crate::control_table::OuterControllerMode::Adrc,
+        }
+    }
+
+    /// Decode a raw mode byte (`0` = PID, `1` = ADRC); unknown bytes
+    /// decode to `Pid`.
+    pub fn from_mode_byte(raw: u8) -> Self {
+        Self::from_mode(
+            crate::control_table::OuterControllerMode::try_from(raw)
+                .unwrap_or(crate::control_table::OuterControllerMode::Pid),
+        )
+    }
+}
+
 pub use actuator_1dof::Actuator1DOF;
 #[cfg(feature = "kinematics-2dof")]
 pub use actuator_2dof::Actuator2DOF;

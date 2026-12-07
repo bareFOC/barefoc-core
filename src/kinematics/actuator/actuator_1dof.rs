@@ -4,11 +4,12 @@
 //! joint position loop (200–500 Hz), output sensor tracking, and transmission Jacobian
 //! gain scheduling ($K_{p,\text{eff}} = K_p / J(\theta)$).
 
+use crate::common::adrc::AdrcController;
 use crate::common::pid::PIDController;
 use crate::common::time::Clock;
-use crate::traits::sensor::Sensor;
-use crate::kinematics::actuator::motor::MotorControl;
+use crate::kinematics::actuator::{MotorControl, OuterController};
 use crate::kinematics::transmission::Transmission;
+use crate::traits::sensor::Sensor;
 
 /// 1-DOF cascaded dual-loop robotic joint actuator.
 pub struct Actuator1DOF<M, T, SOut, C: Clock> {
@@ -20,6 +21,16 @@ pub struct Actuator1DOF<M, T, SOut, C: Clock> {
     pub output_sensor: SOut,
     /// Outer joint position PID controller.
     pub pid_position: PIDController<C>,
+    /// Selected outer-loop controller ([`OuterController::Pid`] default).
+    pub outer_controller: OuterController,
+    /// ADRC outer-loop controller (used only when
+    /// `outer_controller == OuterController::Adrc`); its parameters can be
+    /// tuned via [`configure_adrc`](Self::configure_adrc) or directly.
+    pub adrc: AdrcController,
+    /// Last outer-loop timestamp (µs) for ADRC `dt` derivation.
+    last_outer_us: u32,
+    /// Whether `last_outer_us` holds a valid ADRC-branch timestamp.
+    outer_ts_valid: bool,
     /// Downsample factor for outer position loop relative to inner FOC steps.
     pub outer_downsample: u32,
     /// Downsample counter.
@@ -49,6 +60,10 @@ impl<M, T, SOut, C: Clock> Actuator1DOF<M, T, SOut, C> {
             transmission,
             output_sensor,
             pid_position,
+            outer_controller: OuterController::Pid,
+            adrc: AdrcController::default(),
+            last_outer_us: 0,
+            outer_ts_valid: false,
             outer_downsample: 10,
             motion_cnt: 0,
             target_joint_angle: 0.0,
@@ -56,6 +71,52 @@ impl<M, T, SOut, C: Clock> Actuator1DOF<M, T, SOut, C> {
             last_cmd_velocity: 0.0,
             calib_state: 0,
             calib_progress: 0,
+        }
+    }
+
+    /// Select the outer-loop controller. Switching to (or between modes
+    /// involving) [`OuterController::Adrc`] re-seeds the ESO from `meas`
+    /// via [`AdrcController::reset`] and invalidates the ADRC timestamp
+    /// baseline, so the first ADRC tick uses the 1 ms fallback step.
+    pub fn set_outer_controller(&mut self, mode: OuterController, meas: f32) {
+        if mode != self.outer_controller {
+            if mode == OuterController::Adrc || self.outer_controller == OuterController::Adrc {
+                self.adrc.reset(meas);
+                self.outer_ts_valid = false;
+            }
+            self.outer_controller = mode;
+        }
+    }
+
+    /// Atomically configure the ADRC tuning (`ωc`, `ωo`, `b0`, `limit`);
+    /// returns `false` (tuning untouched) when any value is invalid.
+    /// `limit <= 0` / `NOT_SET` means unlimited output.
+    pub fn configure_adrc(&mut self, omega_c: f32, omega_o: f32, b0: f32, limit: f32) -> bool {
+        if AdrcController::try_new(omega_c, omega_o, b0, limit).is_none() {
+            return false;
+        }
+        self.adrc.set_parameters(omega_c, omega_o, b0);
+        self.adrc.set_limit(limit);
+        true
+    }
+
+    /// Derive the ADRC step `dt` (seconds) from the clock, mirroring the
+    /// PID fallback policy: first tick / non-positive / >0.5 s gaps use
+    /// 1 ms. Only consulted on the ADRC branch, so the PID path's timing
+    /// state is untouched.
+    fn outer_dt(&mut self, clock: &C) -> f32 {
+        let now = clock.now_us();
+        if !self.outer_ts_valid {
+            self.outer_ts_valid = true;
+            self.last_outer_us = now;
+            return 1e-3;
+        }
+        let dt = now.wrapping_sub(self.last_outer_us) as f32 * 1e-6;
+        self.last_outer_us = now;
+        if dt <= 0.0 || dt > 0.5 {
+            1e-3
+        } else {
+            dt
         }
     }
 
@@ -85,7 +146,13 @@ where
         self.current_joint_angle = self.output_sensor.get_angle();
 
         let error = target_joint_angle - self.current_joint_angle;
-        let v_joint_raw = self.pid_position.update(error, clock);
+        let v_joint_raw = match self.outer_controller {
+            OuterController::Pid => self.pid_position.update(error, clock),
+            OuterController::Adrc => {
+                let dt = self.outer_dt(clock);
+                self.adrc.update(target_joint_angle, self.current_joint_angle, dt)
+            }
+        };
 
         let mot_angle = self.motor.shaft_angle();
         let j = self.transmission.jacobian(&[mot_angle])[0][0];

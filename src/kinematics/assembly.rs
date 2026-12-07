@@ -4,11 +4,12 @@
 //! using a single coupling bitmask: every joint is either a 1-DOF joint or a 2-DOF
 //! coupled differential pair. No coarse topology-preset layer is involved.
 
+use crate::common::adrc::AdrcController;
 use crate::common::time::Clock;
 pub use crate::control_table::table::{
     clamp_coupling_mask, clamp_coupling_mask_for_motors, COUPLING_PAIRS,
 };
-use crate::kinematics::actuator::motor::MotorControl;
+use crate::kinematics::actuator::{MotorControl, OuterController};
 use crate::traits::sensor::Sensor;
 
 /// Flash-serializable configuration structure for joint coupling and sensor mapping.
@@ -99,6 +100,16 @@ pub struct JointTelemetry {
     pub pid_d: f32,
     /// Maximum joint target slew rate in rad/s (`<= 0.0` disables slew limiting).
     pub max_vel: f32,
+    /// Selected outer-loop controller for this joint (PID by default).
+    pub outer_controller: OuterController,
+    /// ADRC controller bandwidth `ωc` (rad/s) when ADRC is selected.
+    pub adrc_omega_c: f32,
+    /// ADRC observer bandwidth `ωo` (rad/s) when ADRC is selected.
+    pub adrc_omega_o: f32,
+    /// ADRC nominal control gain `b0` when ADRC is selected.
+    pub adrc_b0: f32,
+    /// ADRC symmetric output limit (`<= 0` = unlimited).
+    pub adrc_limit: f32,
     /// Joint bus address (0-127).
     pub addr: u8,
     /// Joint name UTF-8 bytes null-padded (15 bytes).
@@ -117,6 +128,11 @@ impl Default for JointTelemetry {
             pid_i: 0.0,
             pid_d: 0.0,
             max_vel: 0.0,
+            outer_controller: OuterController::Pid,
+            adrc_omega_c: 15.0,
+            adrc_omega_o: 60.0,
+            adrc_b0: 1.0,
+            adrc_limit: 50.0,
             addr: 0,
             name: [0u8; 15],
         }
@@ -205,6 +221,15 @@ pub struct ActuatorAssembly<const M: usize = 4, const S: usize = 4> {
     pub sensor_velocities: [f32; S],
     /// Internal discrete PID controller states for joints.
     pub pid_states: [JointPidState; M],
+    /// Per-joint ADRC controllers (consulted only on ADRC-selected joints).
+    pub adrc_states: [AdrcController; M],
+    /// Mode last applied to each joint's ADRC state (mode-switch reset
+    /// tracking; mirrors `joints[i].outer_controller` after stepping).
+    adrc_active: [OuterController; M],
+    /// Per-joint last ADRC-step timestamps (µs) for `dt` derivation.
+    adrc_last_us: [u32; M],
+    /// Per-joint ADRC timestamp validity flags.
+    adrc_ts_valid: [bool; M],
     /// Decimation ratio of outer joint loops relative to inner FOC steps.
     pub outer_downsample: u32,
     /// Internal downsample counter.
@@ -245,6 +270,10 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             sensor_angles: [0.0; S],
             sensor_velocities: [0.0; S],
             pid_states: [JointPidState::default(); M],
+            adrc_states: [AdrcController::default(); M],
+            adrc_active: [OuterController::Pid; M],
+            adrc_last_us: [0; M],
+            adrc_ts_valid: [false; M],
             outer_downsample: 10,
             motion_cnt: 0,
             diff_matrix: [[0.5, 0.5], [0.5, -0.5]],
@@ -365,12 +394,79 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         }
     }
 
-    /// Synchronize joint naming, addresses, and target positions from a [`ControlTable`](crate::control_table::ControlTable).
+    /// Synchronize joint naming, addresses, target positions, and
+    /// per-joint outer-controller selection + ADRC tuning from a
+    /// [`ControlTable`](crate::control_table::ControlTable).
     pub fn sync_from_control_table(&mut self, table: &crate::control_table::ControlTable) {
         for i in 0..M.min(4) {
             self.set_joint_addr(i, table.joint_addr(i));
             self.set_joint_name(i, table.joint_name(i));
+            self.joints[i].outer_controller = OuterController::from_mode(table.outer_controller_mode(i));
+            let (oc, oo, b0, lim) = table.adrc_params(i);
+            self.joints[i].adrc_omega_c = oc;
+            self.joints[i].adrc_omega_o = oo;
+            self.joints[i].adrc_b0 = b0;
+            self.joints[i].adrc_limit = lim;
         }
+    }
+
+    /// Run one outer-loop step for a joint through its selected
+    /// controller: the PID path is exactly the historical
+    /// `JointPidState::update` call; the ADRC path syncs the staged
+    /// tuning into the joint's `AdrcController` (resetting the ESO on
+    /// mode entry) and steps it with a clock-derived `dt`.
+    fn outer_joint_velocity(&mut self, joint_idx: usize, target: f32, meas: f32, now: u32) -> f32 {
+        match self.joints[joint_idx].outer_controller {
+            OuterController::Pid => {
+                self.adrc_active[joint_idx] = OuterController::Pid;
+                let j = self.joints[joint_idx];
+                self.pid_states[joint_idx].update(j.pid_p, j.pid_i, j.pid_d, target - meas, now)
+            }
+            OuterController::Adrc => self.adrc_velocity(joint_idx, target, meas, now),
+        }
+    }
+
+    /// ADRC branch of [`outer_joint_velocity`](Self::outer_joint_velocity): applies
+    /// staged tuning changes (invalid staging keeps the previous tuning),
+    /// resets the ESO on mode entry, then steps the observer/control law.
+    fn adrc_velocity(&mut self, joint_idx: usize, target: f32, meas: f32, now: u32) -> f32 {
+        let j = self.joints[joint_idx];
+        let want_limit = if j.adrc_limit == crate::math::NOT_SET || j.adrc_limit < 0.0 {
+            0.0
+        } else {
+            j.adrc_limit
+        };
+        let entered = self.adrc_active[joint_idx] != OuterController::Adrc;
+        let st = &mut self.adrc_states[joint_idx];
+        let params_differ = st.omega_c() != j.adrc_omega_c
+            || st.omega_o() != j.adrc_omega_o
+            || st.b0() != j.adrc_b0
+            || st.limit() != want_limit;
+        if entered || params_differ {
+            let _ = st.set_parameters(j.adrc_omega_c, j.adrc_omega_o, j.adrc_b0);
+            let _ = st.set_limit(want_limit);
+            if entered {
+                st.reset(meas);
+            }
+        }
+        self.adrc_active[joint_idx] = OuterController::Adrc;
+        if entered {
+            self.adrc_ts_valid[joint_idx] = false;
+        }
+        let dt = if !self.adrc_ts_valid[joint_idx] {
+            self.adrc_ts_valid[joint_idx] = true;
+            self.adrc_last_us[joint_idx] = now;
+            1e-3
+        } else {
+            let raw = now.wrapping_sub(self.adrc_last_us[joint_idx]) as f32 * 1e-6;
+            self.adrc_last_us[joint_idx] = now;
+            if raw <= 0.0 || raw > 0.5 {
+                1e-3
+            } else {
+                raw
+            }
+        };
+        self.adrc_states[joint_idx].update(target, meas, dt)
     }
 
     /// Directly update cached angle and velocity for a sensor channel.
@@ -544,12 +640,13 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             self.joints[joint_idx].present_vel = self.sensor_velocities[s];
         }
 
-        let err = self.joints[joint_idx].target_pos - self.joints[joint_idx].present_pos;
         let now = clock.now_us();
-        let p = self.joints[joint_idx].pid_p;
-        let i = self.joints[joint_idx].pid_i;
-        let d = self.joints[joint_idx].pid_d;
-        let v_joint = self.pid_states[joint_idx].update(p, i, d, err, now);
+        let v_joint = self.outer_joint_velocity(
+            joint_idx,
+            self.joints[joint_idx].target_pos,
+            self.joints[joint_idx].present_pos,
+            now,
+        );
 
         let r = self.joints[joint_idx].gear_ratio;
         let gear_ratio = if libm::fabsf(r) < 1e-4 { 1.0 } else { r };
@@ -666,6 +763,8 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         {
             self.pid_states[j1_idx].reset();
             self.pid_states[j2_idx].reset();
+            self.adrc_states[j1_idx].reset(self.joints[j1_idx].present_pos);
+            self.adrc_states[j2_idx].reset(self.joints[j2_idx].present_pos);
             self.motors[m1_idx].target = 0.0;
             self.motors[m2_idx].target = 0.0;
             motors[m1_idx].move_motor(0.0, clock);
@@ -673,18 +772,16 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
             return;
         }
 
-        let v_alpha = self.pid_states[j1_idx].update(
-            self.joints[j1_idx].pid_p,
-            self.joints[j1_idx].pid_i,
-            self.joints[j1_idx].pid_d,
-            err_alpha,
+        let v_alpha = self.outer_joint_velocity(
+            j1_idx,
+            sp_alpha,
+            self.joints[j1_idx].present_pos,
             now,
         );
-        let v_beta = self.pid_states[j2_idx].update(
-            self.joints[j2_idx].pid_p,
-            self.joints[j2_idx].pid_i,
-            self.joints[j2_idx].pid_d,
-            err_beta,
+        let v_beta = self.outer_joint_velocity(
+            j2_idx,
+            sp_beta,
+            self.joints[j2_idx].present_pos,
             now,
         );
 

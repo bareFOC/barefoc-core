@@ -82,6 +82,12 @@ pub enum ApplyConfigError {
     /// Total claimed half-bridges exceed the total provided by the
     /// half-bridge-backed driver slots.
     HalfBridgeBudgetExceeded { claimed: u16, total: u16 },
+    /// Joint slot holds a byte that is not a known [`OuterControllerMode`].
+    InvalidOuterControllerMode { slot: usize, value: u8 },
+    /// Joint slot selects ADRC with tuning outside
+    /// [`adrc_params_valid`] (`ωc`/`ωo`/`b0` must be finite-positive
+    /// within their windows, `limit` finite non-negative).
+    InvalidAdrcParams { slot: usize },
 }
 
 /// Standardized 512-byte Control Table data structure.
@@ -97,6 +103,17 @@ pub struct ControlTable {
     driver_capable_motor_masks: [u16; 4],
     /// Per-driver-slot half-bridge counts (`0` = indexed STEP/DIR silicon).
     driver_half_bridge_counts: [u8; 4],
+    /// Per-joint outer-controller mode bytes (`OuterController{i}Mode`,
+    /// extended MultiBus space `0x264..0x267` like the driver masks).
+    outer_controller_modes: [u8; 4],
+    /// Per-joint ADRC controller bandwidth `ωc` (extended `0x268 + 16·i`).
+    adrc_omega_c: [f32; 4],
+    /// Per-joint ADRC observer bandwidth `ωo`.
+    adrc_omega_o: [f32; 4],
+    /// Per-joint ADRC nominal control gain `b0`.
+    adrc_b0: [f32; 4],
+    /// Per-joint ADRC symmetric output limit (`0` = unlimited).
+    adrc_limit: [f32; 4],
 }
 
 /// Default driver-slot state before BSP seeding: every motor type capable,
@@ -112,6 +129,11 @@ impl Default for ControlTable {
             sensor_supported_masks: [0x7FFF; 4],
             driver_capable_motor_masks: DEFAULT_DRIVER_CAPABLE_MASKS,
             driver_half_bridge_counts: DEFAULT_DRIVER_HALF_BRIDGE_COUNTS,
+            outer_controller_modes: [0; 4],
+            adrc_omega_c: [0.0; 4],
+            adrc_omega_o: [0.0; 4],
+            adrc_b0: [0.0; 4],
+            adrc_limit: [0.0; 4],
         };
         table.load_factory_defaults();
         table
@@ -141,6 +163,11 @@ impl ControlTable {
             sensor_supported_masks: [0x7FFF; 4],
             driver_capable_motor_masks: DEFAULT_DRIVER_CAPABLE_MASKS,
             driver_half_bridge_counts: DEFAULT_DRIVER_HALF_BRIDGE_COUNTS,
+            outer_controller_modes: [0; 4],
+            adrc_omega_c: [0.0; 4],
+            adrc_omega_o: [0.0; 4],
+            adrc_b0: [0.0; 4],
+            adrc_limit: [0.0; 4],
         }
     }
 
@@ -155,6 +182,14 @@ impl ControlTable {
         self.sensor_supported_masks = [0x7FFF; 4];
         self.driver_capable_motor_masks = DEFAULT_DRIVER_CAPABLE_MASKS;
         self.driver_half_bridge_counts = DEFAULT_DRIVER_HALF_BRIDGE_COUNTS;
+        // ADRC factory defaults: every joint on the (behaviour-identical)
+        // PID outer loop with a valid conservative ADRC tuning staged, so
+        // switching a joint to Adrc is a one-register mode write.
+        self.outer_controller_modes = [OuterControllerMode::Pid as u8; 4];
+        self.adrc_omega_c = [DEFAULT_ADRC_OMEGA_C; 4];
+        self.adrc_omega_o = [DEFAULT_ADRC_OMEGA_O; 4];
+        self.adrc_b0 = [DEFAULT_ADRC_B0; 4];
+        self.adrc_limit = [DEFAULT_ADRC_LIMIT; 4];
 
         // EEPROM Identification
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
@@ -1629,6 +1664,127 @@ impl ControlTable {
         true
     }
 
+    // -----------------------------------------------------------------------
+    // Per-joint outer controller & ADRC tuning (OuterController{i}Mode)
+    // -----------------------------------------------------------------------
+    // Mode bytes and gains live out-of-band like `driver_capable_motor_masks`
+    // (extended MultiBus space `0x264..`, see `barefoc-registers`): the
+    // 512-byte table has no contiguous free span for 4 joints × (mode +
+    // ωc + ωo + b0 + limit). Transactional apply carries them because
+    // `apply_config_candidate` copies the whole struct, and
+    // `validate_config` checks them below. Persistence across reboot is
+    // via the runtime INI profile re-applied by bareConfig (the same
+    // mechanism as the RAM-area `Motor{i}Type` bytes).
+
+    /// Read the raw `OuterController{slot}Mode` byte (may be an unknown
+    /// discriminant staged by a host; see [`Self::validate_config`]).
+    pub fn outer_controller_mode_raw(&self, slot: usize) -> u8 {
+        self.outer_controller_modes.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Stage a raw `OuterController{slot}Mode` byte (host/bus staging;
+    /// unknown discriminants are rejected by [`Self::validate_config`]).
+    /// Returns `false` for out-of-range slots.
+    pub fn set_outer_controller_mode_raw(&mut self, slot: usize, raw: u8) -> bool {
+        match self.outer_controller_modes.get_mut(slot) {
+            Some(entry) => {
+                *entry = raw;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Read the per-joint outer controller mode (`0..4`); unknown bytes
+    /// decode to [`OuterControllerMode::Pid`] (the safe default).
+    pub fn outer_controller_mode(&self, slot: usize) -> OuterControllerMode {
+        OuterControllerMode::try_from(self.outer_controller_mode_raw(slot))
+            .unwrap_or(OuterControllerMode::Pid)
+    }
+
+    /// Set the per-joint outer controller mode. Returns `false` for
+    /// out-of-range slots. Switching modes does not reset the firmware
+    /// ADRC observer here — runners call `AdrcController::reset(meas)`
+    /// when they apply the mode (see `Actuator1DOF::set_outer_controller`).
+    pub fn set_outer_controller_mode(&mut self, slot: usize, mode: OuterControllerMode) -> bool {
+        self.set_outer_controller_mode_raw(slot, mode as u8)
+    }
+
+    /// Read the ADRC controller bandwidth `ωc` (rad/s) for joint `slot`.
+    pub fn adrc_omega_c(&self, slot: usize) -> f32 {
+        self.adrc_omega_c.get(slot).copied().unwrap_or(0.0)
+    }
+
+    /// Read the ADRC observer bandwidth `ωo` (rad/s) for joint `slot`.
+    pub fn adrc_omega_o(&self, slot: usize) -> f32 {
+        self.adrc_omega_o.get(slot).copied().unwrap_or(0.0)
+    }
+
+    /// Read the ADRC nominal control gain `b0` for joint `slot`.
+    pub fn adrc_b0(&self, slot: usize) -> f32 {
+        self.adrc_b0.get(slot).copied().unwrap_or(0.0)
+    }
+
+    /// Read the ADRC symmetric output limit for joint `slot`
+    /// (`0` = unlimited).
+    pub fn adrc_limit(&self, slot: usize) -> f32 {
+        self.adrc_limit.get(slot).copied().unwrap_or(0.0)
+    }
+
+    /// Read joint `slot`'s full ADRC tuning `(ωc, ωo, b0, limit)`.
+    pub fn adrc_params(&self, slot: usize) -> (f32, f32, f32, f32) {
+        (
+            self.adrc_omega_c(slot),
+            self.adrc_omega_o(slot),
+            self.adrc_b0(slot),
+            self.adrc_limit(slot),
+        )
+    }
+
+    /// Stage joint `slot`'s ADRC tuning `(ωc, ωo, b0, limit)` verbatim
+    /// (no clamping — [`Self::validate_config`] rejects out-of-window
+    /// values for ADRC-selected joints at apply time). Returns `false`
+    /// for out-of-range slots.
+    pub fn set_adrc_params(&mut self, slot: usize, omega_c: f32, omega_o: f32, b0: f32, limit: f32) -> bool {
+        if slot >= 4 {
+            return false;
+        }
+        self.adrc_omega_c[slot] = omega_c;
+        self.adrc_omega_o[slot] = omega_o;
+        self.adrc_b0[slot] = b0;
+        self.adrc_limit[slot] = limit;
+        true
+    }
+
+    /// Set only `ωc` for joint `slot` (see [`Self::set_adrc_params`]).
+    pub fn set_adrc_omega_c(&mut self, slot: usize, v: f32) {
+        if let Some(e) = self.adrc_omega_c.get_mut(slot) {
+            *e = v;
+        }
+    }
+
+    /// Set only `ωo` for joint `slot` (see [`Self::set_adrc_params`]).
+    pub fn set_adrc_omega_o(&mut self, slot: usize, v: f32) {
+        if let Some(e) = self.adrc_omega_o.get_mut(slot) {
+            *e = v;
+        }
+    }
+
+    /// Set only `b0` for joint `slot` (see [`Self::set_adrc_params`]).
+    pub fn set_adrc_b0(&mut self, slot: usize, v: f32) {
+        if let Some(e) = self.adrc_b0.get_mut(slot) {
+            *e = v;
+        }
+    }
+
+    /// Set only the output limit for joint `slot`
+    /// (see [`Self::set_adrc_params`]).
+    pub fn set_adrc_limit(&mut self, slot: usize, v: f32) {
+        if let Some(e) = self.adrc_limit.get_mut(slot) {
+            *e = v;
+        }
+    }
+
     /// Read the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`).
     pub fn sensor_bus_addr(&self, slot: usize) -> u8 {
         reg_sensor_bus_addr(slot)
@@ -1690,7 +1846,10 @@ impl ControlTable {
     /// inside each slot's `supported_mask` (`None` always allowed); per-slot
     /// motor types are known discriminants, inside each driver slot's
     /// capable-motor mask, claim no more half-bridges than their driver
-    /// provides, and stay within the total half-bridge budget; PWM
+    /// provides, and stay within the total half-bridge budget; per-joint
+    /// outer-controller modes are known discriminants and ADRC-selected
+    /// joints carry tuning inside [`adrc_params_valid`] (PID joints do not
+    /// gate on staged ADRC gains, which are inert until selected); PWM
     /// frequency is unset (`0`) or inside `[MIN_PWM_FREQUENCY_HZ,
     /// MAX_PWM_FREQUENCY_HZ]`; position/voltage/current limits are finite
     /// and ordered; coupling mask uses only defined pair bits.
@@ -1727,6 +1886,19 @@ impl ControlTable {
         let total = self.total_half_bridge_count();
         if claimed > total {
             return Err(ApplyConfigError::HalfBridgeBudgetExceeded { claimed, total });
+        }
+
+        for slot in 0..4 {
+            let raw = self.outer_controller_mode_raw(slot);
+            let mode = OuterControllerMode::try_from(raw).map_err(|_| {
+                ApplyConfigError::InvalidOuterControllerMode { slot, value: raw }
+            })?;
+            if mode == OuterControllerMode::Adrc {
+                let (oc, oo, b0, limit) = self.adrc_params(slot);
+                if !adrc_params_valid(oc, oo, b0, limit) {
+                    return Err(ApplyConfigError::InvalidAdrcParams { slot });
+                }
+            }
         }
 
         let pwm = self.read_u32(REG_PWM_FREQUENCY_HZ);

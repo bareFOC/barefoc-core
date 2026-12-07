@@ -117,6 +117,23 @@
 //! | 0x1F8 | HardwareCapabilities | u32 | RO | Equipped-peripheral bitmask (see [`capabilities`]) |
 //! | 0x1FC | ConfigGeneration | u32 | RO | Applied-config generation counter (increments on each successful transactional apply) |
 //!
+//! Per-joint outer-controller selection and ADRC tuning live in the
+//! extended MultiBus space beyond the 512-byte table (the table has no
+//! contiguous free span left), immediately after
+//! `Driver{i}HalfBridgeCount` at `0x260..0x263`:
+//!
+//! | Address | Name | Type | Access | Description |
+//! |---|---|---|---|---|
+//! | 0x264..0x267 | OuterController{i}Mode | u8 x4 | RW | Per-joint outer loop selector (0=PID, 1=ADRC), joint 0..3 |
+//! | 0x268 + 16i | AdrcOmegaC{i} | f32 | RW | ADRC controller bandwidth ωc (rad/s) |
+//! | 0x26C + 16i | AdrcOmegaO{i} | f32 | RW | ADRC observer bandwidth ωo (rad/s) |
+//! | 0x270 + 16i | AdrcB0{i} | f32 | RW | ADRC nominal control gain b0 |
+//! | 0x274 + 16i | AdrcLimit{i} | f32 | RW | ADRC symmetric output limit (0=unlimited) |
+//!
+//! These are mirrored in dedicated `ControlTable` fields (like the driver
+//! masks) and validated by the transactional apply; every joint defaults
+//! to PID with the `DEFAULT_ADRC_*` tuning staged.
+//!
 //! `REG_PRESENT_TEMP_MOSFET` aliases `REG_PRESENT_TEMPERATURE` (`0x142`) and
 //! `REG_TEMP_LIMIT_MOSFET` aliases `REG_TEMPERATURE_LIMIT` (`0x100`); no
 //! existing register offset is moved. `REG_HARDWARE_CAPABILITIES` sits in the
