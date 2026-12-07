@@ -32,7 +32,8 @@
 //! | 0x80..0x9F | Motor1Bank | 32B | RW | Motor 1 electrical & calibration parameters |
 //! | 0xA0..0xBF | Motor2Bank | 32B | RW | Motor 2 electrical & calibration parameters |
 //! | 0xC0..0xDF | Motor3Bank | 32B | RW | Motor 3 electrical & calibration parameters |
-//! | 0xE0 | *(reserved)* | u8 | – | Reserved (legacy OperatingMode moved to 0x12D) |
+//! | 0xE0 | CmdApplyConfig | u8 | RW | Transactional apply trigger (0x01 = validate + commit staged profile, bump ConfigGeneration) |
+//! | 0xE1 | SecondaryId | u8 | RW | Secondary / group ID |
 //! | 0xE1 | SecondaryId | u8 | RW | Secondary / group ID |
 //! | 0xE2 | *(reserved)* | u8 | – | Reserved (legacy TopologyPreset register removed) |
 //! | 0xE3 | CouplingMask | u8 | RW | Kinematics coupling bitmask: 0x01 (0,1), 0x02 (2,3), 0x04 (1,2), 0x08 (0,2), 0x10 (0,3), 0x20 (1,3) |
@@ -111,13 +112,17 @@
 //! | 0x1E0 | TotalRevolutions | f64 | RO | Lifetime shaft revolutions |
 //! | 0x1E8..0x1F8 | FaultHistory | 16B | RO | Four 4-byte fault records (ring buffer) |
 //! | 0x1F8 | HardwareCapabilities | u32 | RO | Equipped-peripheral bitmask (see [`capabilities`]) |
+//! | 0x1FC | ConfigGeneration | u32 | RO | Applied-config generation counter (increments on each successful transactional apply) |
 //!
 //! `REG_PRESENT_TEMP_MOSFET` aliases `REG_PRESENT_TEMPERATURE` (`0x142`) and
 //! `REG_TEMP_LIMIT_MOSFET` aliases `REG_TEMPERATURE_LIMIT` (`0x100`); no
 //! existing register offset is moved. `REG_HARDWARE_CAPABILITIES` sits in the
 //! RAM tail rather than the `REG_BOARD_NAME` field (`0x11..0x1F`), so a
-//! full-length board-name write cannot corrupt it. `0x17A..0x17F`,
-//! `0x1D5..0x1D7` and `0x1FC..0x1FF` remain reserved for future use.
+//! full-length board-name write cannot corrupt it. `0x17A..0x17F` and
+//! `0x1D5..0x1D7` remain reserved for future use. The transactional-apply
+//! registers (`REG_CMD_APPLY_CONFIG` at the formerly reserved `0xE0`,
+//! `REG_CONFIG_GENERATION` at `0x1FC..0x1FF`) likewise only occupy
+//! previously reserved space.
 
 /// Total byte capacity of the standardized Control Table.
 

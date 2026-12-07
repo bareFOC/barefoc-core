@@ -1174,3 +1174,108 @@ use super::*;
         assert!(table.set_sensor_type(1, SensorType::None));
         assert_eq!(table.sensor_type(1), SensorType::None);
     }
+
+    #[test]
+    fn test_apply_config_bumps_generation_and_clears_trigger() {
+        let mut table = ControlTable::new();
+        assert_eq!(table.config_generation(), 0);
+        assert_eq!(table.poll_apply_config(), None);
+
+        table.request_apply_config();
+        assert_eq!(table.poll_apply_config(), Some(Ok(1)));
+        assert_eq!(table.config_generation(), 1);
+        assert_eq!(table.read_u8(REG_CMD_APPLY_CONFIG), 0);
+        // Trigger consumed: second poll is a no-op.
+        assert_eq!(table.poll_apply_config(), None);
+        assert_eq!(table.config_generation(), 1);
+    }
+
+    #[test]
+    fn test_apply_config_candidate_commits_atomically() {
+        let mut table = ControlTable::new();
+        let mut candidate = table;
+        candidate.write_f32(REG_VELOCITY_LIMIT, 7.5);
+        assert!(candidate.set_sensor_type(0, SensorType::Tmag5273));
+
+        assert_eq!(table.apply_config_candidate(&candidate), Ok(1));
+        assert_eq!(table.config_generation(), 1);
+        assert_eq!(table.read_f32(REG_VELOCITY_LIMIT), 7.5);
+        assert_eq!(table.sensor_type(0), SensorType::Tmag5273);
+    }
+
+    #[test]
+    fn test_apply_config_candidate_reject_leaves_table_untouched() {
+        let mut table = ControlTable::new();
+        table.configure_sensor_slot(0, SensorType::Mt6701, SensorType::Mt6701.bit(), false);
+        let before_bytes = *table.as_bytes();
+        let before_masks: [u16; 4] = core::array::from_fn(|s| table.sensor_supported_mask(s));
+
+        // Reject path 1: candidate violates the slot supported_mask.
+        let mut bad_mask = table;
+        bad_mask.configure_sensor_slot(
+            1,
+            SensorType::Tmag5273,
+            SensorType::default_mask_for_protocol("i2c"),
+            true,
+        );
+        bad_mask.write_u8(REG_SENSOR1_TYPE, SensorType::Mt6701 as u8);
+        assert!(matches!(
+            table.apply_config_candidate(&bad_mask),
+            Err(ApplyConfigError::UnsupportedSensorType { slot: 1, .. })
+        ));
+        assert_eq!(*table.as_bytes(), before_bytes);
+        assert_eq!(
+            core::array::from_fn(|s| table.sensor_supported_mask(s)),
+            before_masks
+        );
+        assert_eq!(table.config_generation(), 0);
+
+        // Reject path 2: candidate changes a locked slot's sensor.
+        let mut bad_lock = table;
+        bad_lock.configure_sensor_slot(0, SensorType::As5600, SensorType::As5600.bit(), false);
+        assert_eq!(
+            table.apply_config_candidate(&bad_lock),
+            Err(ApplyConfigError::LockedSensorSlot { slot: 0 })
+        );
+        assert_eq!(*table.as_bytes(), before_bytes);
+
+        // Reject path 3: inverted position limits.
+        let mut bad_limits = table;
+        bad_limits.write_f32(REG_MIN_POSITION_LIMIT, 2.0);
+        bad_limits.write_f32(REG_MAX_POSITION_LIMIT, -2.0);
+        assert_eq!(
+            table.apply_config_candidate(&bad_limits),
+            Err(ApplyConfigError::InvalidPositionLimits)
+        );
+        assert_eq!(*table.as_bytes(), before_bytes);
+
+        // Reject path 4: out-of-range PWM frequency.
+        let mut bad_pwm = table;
+        bad_pwm.write_u32(REG_PWM_FREQUENCY_HZ, 5);
+        assert_eq!(
+            table.apply_config_candidate(&bad_pwm),
+            Err(ApplyConfigError::InvalidPwmFrequency { value: 5 })
+        );
+        assert_eq!(*table.as_bytes(), before_bytes);
+        assert_eq!(table.config_generation(), 0);
+    }
+
+    #[test]
+    fn test_apply_config_reject_consumes_trigger_without_config_change() {
+        let mut table = ControlTable::new();
+        table.write_f32(REG_MIN_POSITION_LIMIT, 2.0);
+        table.write_f32(REG_MAX_POSITION_LIMIT, -2.0);
+        let before_bytes = *table.as_bytes();
+
+        table.request_apply_config();
+        let mut staged = before_bytes;
+        assert_eq!(
+            table.poll_apply_config(),
+            Some(Err(ApplyConfigError::InvalidPositionLimits))
+        );
+        // Only the trigger byte was consumed; config + generation intact.
+        staged[REG_CMD_APPLY_CONFIG] = 0;
+        assert_eq!(*table.as_bytes(), staged);
+        assert_eq!(table.config_generation(), 0);
+        assert_eq!(table.poll_apply_config(), None);
+    }

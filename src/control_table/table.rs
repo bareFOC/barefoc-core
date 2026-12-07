@@ -46,6 +46,32 @@ pub const fn clamp_coupling_mask(mask: u8) -> u8 {
     clamp_coupling_mask_for_motors(mask, 4)
 }
 
+/// Why a transactional config apply was rejected.
+///
+/// Returned by [`ControlTable::validate_config`],
+/// [`ControlTable::apply_config`], and
+/// [`ControlTable::apply_config_candidate`]. A rejection never partially
+/// modifies the committed table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyConfigError {
+    /// Sensor slot holds a byte that is not a known [`SensorType`].
+    InvalidSensorType { slot: usize, value: u8 },
+    /// Sensor type's bit is outside the slot's `supported_mask`.
+    UnsupportedSensorType { slot: usize, value: u8 },
+    /// Candidate would change a locked (`!runtime_configurable`) slot's sensor.
+    LockedSensorSlot { slot: usize },
+    /// PWM frequency outside `[MIN_PWM_FREQUENCY_HZ, MAX_PWM_FREQUENCY_HZ]` (and non-zero).
+    InvalidPwmFrequency { value: u32 },
+    /// A scalar safety limit (current/velocity/voltage/temperature) is negative or non-finite.
+    InvalidLimit { register: usize },
+    /// `MinPositionLimit > MaxPositionLimit`, or either is non-finite.
+    InvalidPositionLimits,
+    /// Bus-voltage window is negative, non-finite, or inverted.
+    InvalidBusVoltageRange,
+    /// Coupling mask sets bits outside the defined 2-DOF pair bits (`0x3F`).
+    InvalidCouplingMask { value: u8 },
+}
+
 /// Standardized 512-byte Control Table data structure.
 #[derive(Clone, Copy)]
 pub struct ControlTable {
@@ -1450,6 +1476,152 @@ impl ControlTable {
             offset_1: self.sensor_offset_1(),
             offset_2: self.sensor_offset_2(),
             ..crate::traits::sensor::SensorConfig::default()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Transactional apply (`CMD_APPLY_CONFIG` / `REG_CONFIG_GENERATION`)
+    // -----------------------------------------------------------------------
+    // Host tooling stages a runtime profile with contiguous burst writes
+    // (`RUNTIME_PROFILE_BURST_BLOCKS`), then writes `CMD_APPLY_CONFIG` to
+    // `REG_CMD_APPLY_CONFIG`. Firmware polls at a safe tick boundary via
+    // `poll_apply_config`: the staged table is validated as a whole and
+    // only then committed — `REG_CONFIG_GENERATION` increments exactly
+    // once per successful commit, and runners keying derived-config
+    // rebuilds (filter alphas, transmission inverses, PID hydration) off
+    // `config_generation()` see a single atomic transition. A rejected
+    // candidate leaves the committed table untouched.
+
+    /// Applied-config generation counter (`REG_CONFIG_GENERATION`, `0x1FC`).
+    pub fn config_generation(&self) -> u32 {
+        self.read_u32(REG_CONFIG_GENERATION)
+    }
+
+    /// Stage an apply request (write `CMD_APPLY_CONFIG` to
+    /// `REG_CMD_APPLY_CONFIG`). Host/simulator side; firmware consumes it
+    /// via [`Self::poll_apply_config`].
+    pub fn request_apply_config(&mut self) {
+        self.write_u8(REG_CMD_APPLY_CONFIG, CMD_APPLY_CONFIG);
+    }
+
+    /// Validate this table as an apply candidate without mutating it.
+    ///
+    /// Checks, in order: per-slot sensor types are known discriminants and
+    /// inside each slot's `supported_mask` (`None` always allowed); PWM
+    /// frequency is unset (`0`) or inside `[MIN_PWM_FREQUENCY_HZ,
+    /// MAX_PWM_FREQUENCY_HZ]`; position/voltage/current limits are finite
+    /// and ordered; coupling mask uses only defined pair bits.
+    pub fn validate_config(&self) -> Result<(), ApplyConfigError> {
+        for slot in 0..4 {
+            let raw = reg_sensor_type(slot).map(|off| self.read_u8(off)).unwrap_or(0);
+            let ty = SensorType::try_from(raw)
+                .map_err(|_| ApplyConfigError::InvalidSensorType { slot, value: raw })?;
+            let (supported_mask, _) =
+                decode_slot_supported_mask(self.sensor_supported_mask(slot));
+            if ty != SensorType::None && (supported_mask & ty.bit()) == 0 {
+                return Err(ApplyConfigError::UnsupportedSensorType { slot, value: raw });
+            }
+        }
+
+        let pwm = self.read_u32(REG_PWM_FREQUENCY_HZ);
+        if pwm != 0 && !(MIN_PWM_FREQUENCY_HZ..=MAX_PWM_FREQUENCY_HZ).contains(&pwm) {
+            return Err(ApplyConfigError::InvalidPwmFrequency { value: pwm });
+        }
+
+        let finite_non_negative = |v: f32| v.is_finite() && v >= 0.0;
+        if !finite_non_negative(self.current_limit()) {
+            return Err(ApplyConfigError::InvalidLimit { register: REG_CURRENT_LIMIT });
+        }
+        if !finite_non_negative(self.read_f32(REG_VELOCITY_LIMIT)) {
+            return Err(ApplyConfigError::InvalidLimit { register: REG_VELOCITY_LIMIT });
+        }
+        if !finite_non_negative(self.voltage_limit()) {
+            return Err(ApplyConfigError::InvalidLimit { register: REG_VOLTAGE_LIMIT });
+        }
+        if !self.read_f32(REG_TEMPERATURE_LIMIT).is_finite() {
+            return Err(ApplyConfigError::InvalidLimit { register: REG_TEMPERATURE_LIMIT });
+        }
+
+        let (pos_min, pos_max) = (self.min_position_limit(), self.max_position_limit());
+        if !pos_min.is_finite() || !pos_max.is_finite() || pos_min > pos_max {
+            return Err(ApplyConfigError::InvalidPositionLimits);
+        }
+
+        let (bus_min, bus_max) = (
+            self.read_f32(REG_MIN_BUS_VOLTAGE),
+            self.read_f32(REG_MAX_BUS_VOLTAGE),
+        );
+        if !finite_non_negative(bus_min) || !bus_max.is_finite() || bus_min > bus_max {
+            return Err(ApplyConfigError::InvalidBusVoltageRange);
+        }
+
+        if self.read_u8(REG_COUPLING_MASK) & !0x3F != 0 {
+            return Err(ApplyConfigError::InvalidCouplingMask {
+                value: self.read_u8(REG_COUPLING_MASK),
+            });
+        }
+        Ok(())
+    }
+
+    /// Transactionally apply this table in place: validate, then commit.
+    ///
+    /// On success the generation counter increments (wrapping) and the
+    /// `REG_CMD_APPLY_CONFIG` trigger byte is cleared; the new generation
+    /// is returned. On failure the table is left completely untouched
+    /// (including the trigger byte) and the error is returned —
+    /// [`Self::poll_apply_config`] clears the trigger after consuming a
+    /// rejected request so it is not retried every tick.
+    pub fn apply_config(&mut self) -> Result<u32, ApplyConfigError> {
+        self.validate_config()?;
+        let generation = self.config_generation().wrapping_add(1);
+        self.write_u32(REG_CONFIG_GENERATION, generation);
+        self.write_u8(REG_CMD_APPLY_CONFIG, 0);
+        Ok(generation)
+    }
+
+    /// Transactionally apply a staged `candidate` table (validate → commit).
+    ///
+    /// The candidate is validated as a whole — including locked-slot
+    /// sensor types, which must equal the currently committed types —
+    /// before anything is copied. On success this table becomes the
+    /// candidate with its generation incremented and trigger cleared. On
+    /// any failure `self` (bytes, masks, generation) is left completely
+    /// untouched.
+    pub fn apply_config_candidate(
+        &mut self,
+        candidate: &ControlTable,
+    ) -> Result<u32, ApplyConfigError> {
+        candidate.validate_config()?;
+        for slot in 0..4 {
+            let (_, runtime_configurable) =
+                decode_slot_supported_mask(candidate.sensor_supported_mask(slot));
+            if !runtime_configurable && candidate.sensor_type(slot) != self.sensor_type(slot) {
+                return Err(ApplyConfigError::LockedSensorSlot { slot });
+            }
+        }
+        let generation = candidate.config_generation().wrapping_add(1);
+        *self = *candidate;
+        self.write_u32(REG_CONFIG_GENERATION, generation);
+        self.write_u8(REG_CMD_APPLY_CONFIG, 0);
+        Ok(generation)
+    }
+
+    /// Poll the apply trigger at a safe tick boundary.
+    ///
+    /// Returns `None` when no apply was requested, `Some(Ok(generation))`
+    /// after a successful commit, or `Some(Err(_))` when the staged table
+    /// was rejected (committed configuration unchanged).
+    pub fn poll_apply_config(&mut self) -> Option<Result<u32, ApplyConfigError>> {
+        if self.read_u8(REG_CMD_APPLY_CONFIG) == CMD_APPLY_CONFIG {
+            let result = self.apply_config();
+            if result.is_err() {
+                // Consume the rejected request so the tick loop does not
+                // retry it forever; committed config stays untouched.
+                self.write_u8(REG_CMD_APPLY_CONFIG, 0);
+            }
+            Some(result)
+        } else {
+            None
         }
     }
 

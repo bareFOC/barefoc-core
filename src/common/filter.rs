@@ -70,6 +70,16 @@ pub struct LowPassFilter<C: Clock> {
     ts: f32,
     y_prev: f32,
     timestamp_prev: u32,
+    /// Precomputed smoothing factor `alpha = Tf / (Tf + dt)` for the
+    /// fixed-`Ts` path (and for the last adaptive `dt` seen). Recomputed
+    /// only when `Tf`/`Ts` change or an adaptive `dt` differs from the
+    /// cached one — never unconditionally per sample.
+    alpha_cached: f32,
+    /// Sample interval the cached `alpha` was derived from.
+    alpha_dt: f32,
+    /// Dirty flag: `true` when `alpha_cached` no longer matches
+    /// `tf`/`ts` and must be recomputed on next use.
+    alpha_dirty: bool,
     _clock: core::marker::PhantomData<C>,
 }
 
@@ -82,13 +92,53 @@ impl<C: Clock> LowPassFilter<C> {
     /// store the clock itself, so the same clock can be shared
     /// across many filters without lifetime entanglement.
     pub fn new(tf: f32, ts: f32, clock: &C) -> Self {
-        Self {
+        let mut filter = Self {
             tf,
             ts,
             y_prev: 0.0,
             timestamp_prev: clock.now_us(),
+            alpha_cached: 0.0,
+            alpha_dt: 0.0,
+            alpha_dirty: true,
             _clock: core::marker::PhantomData,
+        };
+        // Eagerly precompute for a fixed sample time so the hot loop
+        // never pays the division; adaptive timing stays lazy/dirty.
+        if isset(ts) {
+            filter.alpha_cached = tf / (tf + ts);
+            filter.alpha_dt = ts;
+            filter.alpha_dirty = false;
         }
+        filter
+    }
+
+    /// Smoothing factor `alpha = Tf / (Tf + dt)` currently in effect.
+    ///
+    /// For a fixed `Ts` this is the precomputed constant. For adaptive
+    /// timing it is the factor derived from the most recent measured
+    /// `dt` (recomputed once and cached when `dt` changes). Returns
+    /// `0.0` before the first adaptive sample has established a `dt`.
+    pub fn alpha(&self) -> f32 {
+        self.alpha_cached
+    }
+
+    /// Whether the cached `alpha` is stale relative to `Tf`/`Ts`.
+    pub fn alpha_is_dirty(&self) -> bool {
+        self.alpha_dirty
+    }
+
+    /// Recompute the cached `alpha` for sample interval `dt` when the
+    /// cache is dirty or `dt` differs from the cached interval.
+    /// Returns the alpha to use for this sample. This is the *only*
+    /// place the division runs, and only on a cache miss.
+    #[inline]
+    fn alpha_for(&mut self, dt: f32) -> f32 {
+        if self.alpha_dirty || self.alpha_dt != dt {
+            self.alpha_cached = self.tf / (self.tf + dt);
+            self.alpha_dt = dt;
+            self.alpha_dirty = false;
+        }
+        self.alpha_cached
     }
 
     /// Filter time constant `Tf` (seconds).
@@ -96,10 +146,15 @@ impl<C: Clock> LowPassFilter<C> {
         self.tf
     }
 
-    /// Update the filter time constant `Tf` (seconds). Takes effect on
-    /// the next call to [`update`](Self::update).
+    /// Update the filter time constant `Tf` (seconds). Marks the
+    /// cached `alpha` dirty; it is recomputed once on the next
+    /// [`update`](Self::update) (immediately for a fixed `Ts`).
     pub fn set_tf(&mut self, tf: f32) {
         self.tf = tf;
+        self.alpha_dirty = true;
+        if isset(self.ts) {
+            let _ = self.alpha_for(self.ts);
+        }
     }
 
     /// Fixed sample time `Ts` (seconds), or [`NOT_SET`] for adaptive
@@ -119,6 +174,10 @@ impl<C: Clock> LowPassFilter<C> {
     pub fn set_ts(&mut self, ts: f32, clock: &C) {
         self.ts = ts;
         self.timestamp_prev = clock.now_us();
+        self.alpha_dirty = true;
+        if isset(ts) {
+            let _ = self.alpha_for(ts);
+        }
     }
 
     /// Process one input sample and return the filtered value.
@@ -158,7 +217,9 @@ impl<C: Clock> LowPassFilter<C> {
             self.timestamp_prev = timestamp;
         }
 
-        let alpha = self.tf / (self.tf + dt);
+        // Cache hit in the steady state: alpha_for only divides when
+        // Tf/Ts changed or the measured dt is new.
+        let alpha = self.alpha_for(dt);
         let y = alpha * self.y_prev + (1.0 - alpha) * x;
         self.y_prev = y;
         y
@@ -310,5 +371,69 @@ mod tests {
         let yb = lpf_b.update(1.0, &clock_b);
         // Both must use dt = 0.001 → α = 10/11 → y = 1/11.
         assert!((ya - yb).abs() < TEST_TOL, "fixed Ts ignored: {ya} vs {yb}");
+    }
+
+    /// Reference per-sample recomputation (pre-precompute behaviour):
+    /// `alpha = Tf / (Tf + dt)` evaluated on every sample.
+    fn reference_fixed_ts_step(tf: f32, dt: f32, y_prev: f32, x: f32) -> f32 {
+        let alpha = tf / (tf + dt);
+        alpha * y_prev + (1.0 - alpha) * x
+    }
+
+    #[test]
+    fn fixed_ts_alpha_is_precomputed_and_matches_recomputation() {
+        // Fixed Ts: alpha must be cached at construction, stay clean,
+        // and produce bit-identical output to per-sample recomputation
+        // (same division, evaluated once instead of per sample).
+        let (mut lpf, clock) = fixture(0.010, 0.001, 0);
+        assert!(!lpf.alpha_is_dirty(), "fixed-Ts alpha precomputed at construction");
+        assert_eq!(lpf.alpha(), 0.010_f32 / (0.010_f32 + 0.001_f32));
+
+        let mut y_ref = 0.0_f32;
+        for x in [1.0_f32, -0.5, 3.25, 0.0, 2.0] {
+            let y = lpf.update(x, &clock);
+            y_ref = reference_fixed_ts_step(0.010, 0.001, y_ref, x);
+            assert_eq!(y.to_bits(), y_ref.to_bits(), "x={x}: {y} vs {y_ref}");
+            assert!(!lpf.alpha_is_dirty(), "cache must stay clean across samples");
+        }
+    }
+
+    #[test]
+    fn alpha_cache_invalidates_on_tf_and_ts_change() {
+        let (mut lpf, clock) = fixture(0.010, 0.001, 0);
+        lpf.set_tf(0.020);
+        assert!(!lpf.alpha_is_dirty(), "fixed-Ts set_tf refreshes immediately");
+        assert_eq!(lpf.alpha(), 0.020_f32 / (0.020_f32 + 0.001_f32));
+
+        lpf.set_ts(0.002, &clock);
+        assert_eq!(lpf.alpha(), 0.020_f32 / (0.020_f32 + 0.002_f32));
+
+        // Adaptive: set_tf only dirties; next update recomputes once.
+        lpf.set_ts(NOT_SET, &clock);
+        lpf.set_tf(0.010);
+        assert!(lpf.alpha_is_dirty());
+        clock.advance_us(1_000);
+        let _ = lpf.update(1.0, &clock);
+        assert!(!lpf.alpha_is_dirty(), "recomputed once on first adaptive sample");
+        assert_eq!(lpf.alpha(), 0.010_f32 / (0.010_f32 + 0.001_f32));
+    }
+
+    #[test]
+    fn adaptive_alpha_caches_repeated_dt() {
+        // Repeated identical dt must hit the cache and stay numerically
+        // identical to per-sample recomputation; a new dt recomputes.
+        let (mut lpf, clock) = fixture(0.010, NOT_SET, 0);
+        let mut y_prev = 0.0_f32;
+        for _ in 0..5 {
+            clock.advance_us(1_000);
+            let y = lpf.update(1.0, &clock);
+            y_prev = reference_fixed_ts_step(0.010, 0.001, y_prev, 1.0);
+            assert_eq!(y.to_bits(), y_prev.to_bits());
+        }
+        clock.advance_us(2_000);
+        let y = lpf.update(1.0, &clock);
+        let expected = reference_fixed_ts_step(0.010, 0.002, y_prev, 1.0);
+        assert_eq!(y.to_bits(), expected.to_bits());
+        assert_eq!(lpf.alpha(), 0.010_f32 / (0.010_f32 + 0.002_f32));
     }
 }
