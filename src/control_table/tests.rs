@@ -1261,6 +1261,155 @@ use super::*;
     }
 
     #[test]
+    fn test_motor_type_lock_mask_and_budget() {
+        // drv8311h-like slot 0 (3 HB, BLDC|DC, runtime configurable) and a
+        // locked tmc2209-like slot 1 (indexed, Stepper only).
+        let mut table = ControlTable::new();
+        table.configure_driver_slot(
+            0,
+            MotorType::Bldc,
+            MotorType::Bldc.bit() | MotorType::Dc.bit(),
+            true,
+            3,
+        );
+        table.configure_driver_slot(1, MotorType::Stepper, MotorType::Stepper.bit(), false, 0);
+        assert_eq!(table.motor_type(0), MotorType::Bldc);
+        assert_eq!(table.motor_type(1), MotorType::Stepper);
+        assert!(table.is_driver_slot_locked(1));
+        assert!(!table.is_driver_slot_locked(0));
+        assert_eq!(
+            table.driver_capable_motor_mask(1),
+            (MotorType::Stepper.bit(), false)
+        );
+
+        // Runtime switch BLDC -> DC on the 3-HB stage succeeds.
+        assert!(table.set_motor_type(0, MotorType::Dc));
+        assert_eq!(table.motor_type(0), MotorType::Dc);
+        // Stepper is outside slot 0's mask (and claims 4 > 3 HB): rejected.
+        assert!(!table.set_motor_type(0, MotorType::Stepper));
+        assert_eq!(table.motor_type(0), MotorType::Dc);
+        // Locked slot rejects any change but accepts its locked type.
+        assert!(!table.set_motor_type(1, MotorType::Bldc));
+        assert!(!table.set_motor_type(1, MotorType::None));
+        assert!(table.set_motor_type(1, MotorType::Stepper));
+        assert_eq!(table.motor_type(1), MotorType::Stepper);
+        // Out-of-range slot.
+        assert!(!table.set_motor_type(4, MotorType::Dc));
+    }
+
+    #[test]
+    fn test_motor_type_half_bridge_budget() {
+        // Two 3-HB drivers: total budget 6. BLDC(3) + BLDC(3) fits;
+        // a third BLDC claim would overcommit.
+        let mut table = ControlTable::new();
+        for slot in 0..2 {
+            table.configure_driver_slot(
+                slot,
+                MotorType::None,
+                MotorType::Bldc.bit() | MotorType::Dc.bit(),
+                true,
+                3,
+            );
+        }
+        table.configure_driver_slot(2, MotorType::None, 0, true, 0);
+        table.configure_driver_slot(3, MotorType::None, 0, true, 0);
+        assert!(table.set_motor_type(0, MotorType::Bldc));
+        assert!(table.set_motor_type(1, MotorType::Bldc));
+        assert_eq!(table.claimed_half_bridges(), 6);
+        assert_eq!(table.total_half_bridge_count(), 6);
+        assert!(table.validate_config().is_ok());
+
+        // Write the raw byte past the API: transactional validation must
+        // reject via the per-slot mask (slot 2 has mask 0), leaving the
+        // generation untouched.
+        let mut candidate = table;
+        candidate.write_u8(REG_MOTOR2_TYPE, MotorType::Bldc as u8);
+        assert!(matches!(
+            table.apply_config_candidate(&candidate),
+            Err(ApplyConfigError::UnsupportedMotorType { slot: 2, .. })
+        ));
+        assert_eq!(table.config_generation(), 0);
+        assert_eq!(table.motor_type(2), MotorType::None);
+
+        // Budget overcommit on half-bridge-backed slots: candidate claims
+        // BLDC+BLDC+DC = 8 > 6 while each slot is individually in-mask.
+        let mut table2 = ControlTable::new();
+        for slot in 0..3 {
+            table2.configure_driver_slot(
+                slot,
+                MotorType::None,
+                MotorType::Bldc.bit() | MotorType::Dc.bit(),
+                true,
+                3,
+            );
+        }
+        table2.configure_driver_slot(3, MotorType::None, 0, true, 0);
+        // Total budget here is 9 (3 slots x 3 HB) so shrink via counts:
+        table2.set_driver_half_bridge_count(2, 2);
+        let mut over = table2;
+        over.write_u8(REG_MOTOR0_TYPE, MotorType::Bldc as u8);
+        over.write_u8(REG_MOTOR1_TYPE, MotorType::Bldc as u8);
+        over.write_u8(REG_MOTOR2_TYPE, MotorType::Dc as u8);
+        // claimed 3+3+2=8, total 3+3+2=8 → fits; bump slot0 raw to Stepper
+        // is out-of-mask, so instead verify the exact-fit boundary applies.
+        assert_eq!(over.apply_config(), Ok(1));
+        let mut over2 = over;
+        over2.set_driver_half_bridge_count(2, 1);
+        over2.write_u8(REG_MOTOR2_TYPE, MotorType::Bldc as u8);
+        assert!(matches!(
+            over2.validate_config(),
+            Err(ApplyConfigError::MotorClaimExceedsDriver { slot: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn test_motor_type_transactional_locked_reject() {
+        let mut table = ControlTable::new();
+        table.configure_driver_slot(0, MotorType::Stepper, MotorType::Stepper.bit(), false, 0);
+        table.configure_driver_slot(
+            1,
+            MotorType::Bldc,
+            MotorType::Bldc.bit() | MotorType::Dc.bit(),
+            true,
+            3,
+        );
+        let before = *table.as_bytes();
+
+        // Candidate flips the locked slot's type (and relabels it unlocked
+        // to try to slip past): must reject as LockedMotorSlot via the
+        // committed lock state, generation unchanged, bytes untouched.
+        let mut candidate = table;
+        candidate.configure_driver_slot(
+            0,
+            MotorType::Bldc,
+            MotorType::Bldc.bit() | MotorType::Dc.bit(),
+            true,
+            3,
+        );
+        assert_eq!(
+            table.apply_config_candidate(&candidate),
+            Err(ApplyConfigError::LockedMotorSlot { slot: 0 })
+        );
+        assert_eq!(*table.as_bytes(), before);
+        assert_eq!(table.config_generation(), 0);
+
+        // Unknown motor-type byte rejects in validate.
+        let mut bad = table;
+        bad.write_u8(REG_MOTOR1_TYPE, 9);
+        assert_eq!(
+            bad.validate_config(),
+            Err(ApplyConfigError::InvalidMotorType { slot: 1, value: 9 })
+        );
+
+        // Legal runtime switch BLDC -> DC applies transactionally.
+        let mut good = table;
+        good.write_u8(REG_MOTOR1_TYPE, MotorType::Dc as u8);
+        assert_eq!(table.apply_config_candidate(&good), Ok(1));
+        assert_eq!(table.motor_type(1), MotorType::Dc);
+        assert_eq!(table.config_generation(), 1);
+    }
+
+    #[test]
     fn test_apply_config_reject_consumes_trigger_without_config_change() {
         let mut table = ControlTable::new();
         table.write_f32(REG_MIN_POSITION_LIMIT, 2.0);

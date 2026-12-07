@@ -60,7 +60,8 @@
 //! | 0x128 | ProfileAcceleration | f32 | RW | Trapezoidal trajectory acceleration (rad/s^2) |
 //! | 0x12C | TorqueEnable | u8 | RW | Motor bridge drive enable (0=Coast, 1=Enable) |
 //! | 0x12D | OperatingMode | u8 | RW | Motion control mode (0..7) |
-//! | 0x12E..0x12F | *(reserved)* | 2B | – | Command header alignment padding |
+//! | 0x12E | Motor0Type | u8 | RW | Runtime motor type slot 0 (0=None, 1=BLDC, 2=DC, 3=Stepper; formerly command-block padding) |
+//! | 0x12F | Motor1Type | u8 | RW | Runtime motor type slot 1 (formerly command-block padding) |
 //! | 0x130 | GoalPosition | f32 | RW | Target position setpoint (rad) |
 //! | 0x134 | GoalVelocity | f32 | RW | Target velocity setpoint (rad/s) |
 //! | 0x138 | GoalCurrent | f32 | RW | Target current / torque setpoint (A) |
@@ -107,6 +108,8 @@
 //! | 0x1D0 | LoopTimeUs | u16 | RO | Latest control-loop execution time (µs) |
 //! | 0x1D2 | MaxLoopJitterUs | u16 | RO | Maximum observed loop jitter (µs) |
 //! | 0x1D4 | CpuLoadPct | u8 | RO | RTOS CPU load percentage (0..100) |
+//! | 0x1D5 | Motor2Type | u8 | RW | Runtime motor type slot 2 (formerly reserved tail) |
+//! | 0x1D6 | Motor3Type | u8 | RW | Runtime motor type slot 3 (formerly reserved tail; 0x1D7 stays reserved) |
 //! | 0x1D8 | HardwareErrorStatusExt | u32 | RO | Extended 32-bit fault flags (bits 16..20) |
 //! | 0x1DC | TotalOperatingHours | f32 | RO | Lifetime operating hours |
 //! | 0x1E0 | TotalRevolutions | f64 | RO | Lifetime shaft revolutions |
@@ -118,8 +121,9 @@
 //! `REG_TEMP_LIMIT_MOSFET` aliases `REG_TEMPERATURE_LIMIT` (`0x100`); no
 //! existing register offset is moved. `REG_HARDWARE_CAPABILITIES` sits in the
 //! RAM tail rather than the `REG_BOARD_NAME` field (`0x11..0x1F`), so a
-//! full-length board-name write cannot corrupt it. `0x17A..0x17F` and
-//! `0x1D5..0x1D7` remain reserved for future use. The transactional-apply
+//! full-length board-name write cannot corrupt it. `0x17A..0x17F` remains
+//! reserved for future use, and `0x1D5..0x1D6` host `Motor2Type`/`Motor3Type`
+//! (`0x1D7` stays reserved). The transactional-apply
 //! registers (`REG_CMD_APPLY_CONFIG` at the formerly reserved `0xE0`,
 //! `REG_CONFIG_GENERATION` at `0x1FC..0x1FF`) likewise only occupy
 //! previously reserved space.

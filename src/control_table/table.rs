@@ -70,6 +70,18 @@ pub enum ApplyConfigError {
     InvalidBusVoltageRange,
     /// Coupling mask sets bits outside the defined 2-DOF pair bits (`0x3F`).
     InvalidCouplingMask { value: u8 },
+    /// Motor slot holds a byte that is not a known [`MotorType`].
+    InvalidMotorType { slot: usize, value: u8 },
+    /// Motor type's bit is outside the driver slot's capable-motor mask.
+    UnsupportedMotorType { slot: usize, value: u8 },
+    /// Candidate would change a locked (`!runtime_configurable`) driver
+    /// slot's motor type.
+    LockedMotorSlot { slot: usize },
+    /// Motor type claims more half-bridges than its driver slot provides.
+    MotorClaimExceedsDriver { slot: usize, claim: u8, count: u8 },
+    /// Total claimed half-bridges exceed the total provided by the
+    /// half-bridge-backed driver slots.
+    HalfBridgeBudgetExceeded { claimed: u16, total: u16 },
 }
 
 /// Standardized 512-byte Control Table data structure.
@@ -79,13 +91,27 @@ pub struct ControlTable {
     /// Per-slot read-only capability bitmasks (bits 0..14 = `1 << SensorType as u8`,
     /// bit 15 = [`SENSOR_MASK_LOCKED_BIT`] when `!runtime_configurable`).
     sensor_supported_masks: [u16; 4],
+    /// Per-driver-slot read-only capable-motor masks (bits = `1 << MotorType
+    /// as u8`, bit 15 = [`MOTOR_MASK_LOCKED_BIT`] when locked). Mirrors
+    /// `sensor_supported_masks`; seeded from BSP driver presets.
+    driver_capable_motor_masks: [u16; 4],
+    /// Per-driver-slot half-bridge counts (`0` = indexed STEP/DIR silicon).
+    driver_half_bridge_counts: [u8; 4],
 }
+
+/// Default driver-slot state before BSP seeding: every motor type capable,
+/// unlocked, on a permissive 3-half-bridge stage (mirrors the permissive
+/// default sensor mask `0x7FFF`).
+const DEFAULT_DRIVER_CAPABLE_MASKS: [u16; 4] = [0x000F; 4];
+const DEFAULT_DRIVER_HALF_BRIDGE_COUNTS: [u8; 4] = [3; 4];
 
 impl Default for ControlTable {
     fn default() -> Self {
         let mut table = Self {
             bytes: [0u8; CONTROL_TABLE_SIZE],
             sensor_supported_masks: [0x7FFF; 4],
+            driver_capable_motor_masks: DEFAULT_DRIVER_CAPABLE_MASKS,
+            driver_half_bridge_counts: DEFAULT_DRIVER_HALF_BRIDGE_COUNTS,
         };
         table.load_factory_defaults();
         table
@@ -113,6 +139,8 @@ impl ControlTable {
         Self {
             bytes: [0u8; CONTROL_TABLE_SIZE],
             sensor_supported_masks: [0x7FFF; 4],
+            driver_capable_motor_masks: DEFAULT_DRIVER_CAPABLE_MASKS,
+            driver_half_bridge_counts: DEFAULT_DRIVER_HALF_BRIDGE_COUNTS,
         }
     }
 
@@ -125,6 +153,8 @@ impl ControlTable {
     pub fn load_factory_defaults(&mut self) {
         self.bytes.fill(0);
         self.sensor_supported_masks = [0x7FFF; 4];
+        self.driver_capable_motor_masks = DEFAULT_DRIVER_CAPABLE_MASKS;
+        self.driver_half_bridge_counts = DEFAULT_DRIVER_HALF_BRIDGE_COUNTS;
 
         // EEPROM Identification
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
@@ -1449,6 +1479,156 @@ impl ControlTable {
         true
     }
 
+    // -----------------------------------------------------------------------
+    // Runtime motor type & driver capability (Driver{i}CapableMotorMask)
+    // -----------------------------------------------------------------------
+    // Driver masks/counts live out-of-band like `sensor_supported_masks`
+    // (extended MultiBus space `0x250..`/`0x260..`, seeded from BSP driver
+    // presets); `Motor{i}Type` bytes live in the table at the reserved
+    // `0x12E/0x12F/0x1D5/0x1D6` bytes so transactional apply carries them.
+
+    /// Read the raw `Driver{slot}CapableMotorMask` (`u16` including
+    /// [`MOTOR_MASK_LOCKED_BIT`]).
+    pub fn driver_capable_motor_mask_raw(&self, slot: usize) -> u16 {
+        self.driver_capable_motor_masks.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Set the raw `Driver{slot}CapableMotorMask` (firmware/BSP seeding).
+    pub fn set_driver_capable_motor_mask(&mut self, slot: usize, mask: u16) {
+        if let Some(entry) = self.driver_capable_motor_masks.get_mut(slot) {
+            *entry = mask;
+        }
+    }
+
+    /// Decode `Driver{slot}CapableMotorMask` into
+    /// `(capable_motor_mask, runtime_configurable)`.
+    pub fn driver_capable_motor_mask(&self, slot: usize) -> (u16, bool) {
+        decode_driver_capable_motor_mask(self.driver_capable_motor_mask_raw(slot))
+    }
+
+    /// Read the half-bridge count of driver slot `slot` (`0` = indexed
+    /// STEP/DIR silicon with no half-bridge stage).
+    pub fn driver_half_bridge_count(&self, slot: usize) -> u8 {
+        self.driver_half_bridge_counts.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Set the half-bridge count of driver slot `slot` (firmware/BSP seeding).
+    pub fn set_driver_half_bridge_count(&mut self, slot: usize, count: u8) {
+        if let Some(entry) = self.driver_half_bridge_counts.get_mut(slot) {
+            *entry = count;
+        }
+    }
+
+    /// Returns `true` when driver slot `slot` (`0..4`) is locked
+    /// (`!runtime_configurable`, e.g. `tmc2209` STEP/DIR silicon).
+    pub fn is_driver_slot_locked(&self, slot: usize) -> bool {
+        !self.driver_capable_motor_mask(slot).1
+    }
+
+    /// Seed a driver slot's capable-motor mask, lock state, half-bridge
+    /// count, and default [`MotorType`] from BSP preset metadata
+    /// (`DriverSlotMeta` in generated `bsp` code).
+    ///
+    /// When `runtime_configurable == false`, the slot's active `MotorType`
+    /// is forced to `default_type` even if stale EEPROM contained another
+    /// value. When `true`, a current `None`/out-of-mask type is seeded to
+    /// `default_type`.
+    pub fn configure_driver_slot(
+        &mut self,
+        slot: usize,
+        default_type: MotorType,
+        capable_motor_mask: u16,
+        runtime_configurable: bool,
+        half_bridge_count: u8,
+    ) {
+        if slot >= 4 {
+            return;
+        }
+        self.driver_capable_motor_masks[slot] =
+            encode_driver_capable_motor_mask(capable_motor_mask, runtime_configurable);
+        self.driver_half_bridge_counts[slot] = half_bridge_count;
+        if let Some(off) = reg_motor_type(slot) {
+            if !runtime_configurable {
+                self.write_u8(off, default_type as u8);
+            } else {
+                let current = self.motor_type(slot);
+                if current == MotorType::None || (capable_motor_mask & current.bit()) == 0 {
+                    self.write_u8(off, default_type as u8);
+                }
+            }
+        }
+    }
+
+    /// Read the raw `Motor{slot}Type` byte (may be an unknown discriminant
+    /// staged by a host; see [`Self::validate_config`]).
+    pub fn motor_type_raw(&self, slot: usize) -> u8 {
+        reg_motor_type(slot).map(|off| self.read_u8(off)).unwrap_or(0)
+    }
+
+    /// Read the runtime [`MotorType`] for motor slot `slot` (`0..4`);
+    /// unknown bytes decode to [`MotorType::None`].
+    pub fn motor_type(&self, slot: usize) -> MotorType {
+        MotorType::try_from(self.motor_type_raw(slot)).unwrap_or(MotorType::None)
+    }
+
+    /// Total half-bridges provided by half-bridge-backed driver slots
+    /// (indexed slots with count `0` contribute nothing).
+    pub fn total_half_bridge_count(&self) -> u16 {
+        self.driver_half_bridge_counts
+            .iter()
+            .map(|c| *c as u16)
+            .sum()
+    }
+
+    /// Total half-bridges claimed by the active motor types on
+    /// half-bridge-backed slots (indexed STEP/DIR slots excluded).
+    pub fn claimed_half_bridges(&self) -> u16 {
+        let mut claimed = 0u16;
+        for slot in 0..4 {
+            if self.driver_half_bridge_count(slot) > 0 {
+                claimed += self.motor_type(slot).half_bridge_claim() as u16;
+            }
+        }
+        claimed
+    }
+
+    /// Set the runtime [`MotorType`] for motor slot `slot` (`0..4`).
+    ///
+    /// Rejects writes (returns `false`, leaving the active type untouched)
+    /// when the slot is out of range, locked (`!runtime_configurable`),
+    /// the type's bit is absent from the slot's capable-motor mask, the
+    /// type claims more half-bridges than the driver slot provides
+    /// (half-bridge-backed slots only), or the resulting total claim
+    /// exceeds the total half-bridge budget. `None` is always accepted on
+    /// unlocked slots. Transactional staging uses the same rules via
+    /// [`Self::validate_config`] / [`Self::apply_config_candidate`].
+    pub fn set_motor_type(&mut self, slot: usize, motor_type: MotorType) -> bool {
+        let Some(off) = reg_motor_type(slot) else {
+            return false;
+        };
+        let (capable_mask, runtime_configurable) = self.driver_capable_motor_mask(slot);
+        if !runtime_configurable {
+            return self.motor_type(slot) == motor_type;
+        }
+        if motor_type != MotorType::None && (capable_mask & motor_type.bit()) == 0 {
+            return false;
+        }
+        let count = self.driver_half_bridge_count(slot);
+        if count > 0 && motor_type.half_bridge_claim() > count {
+            return false;
+        }
+        if count > 0 {
+            let mut claimed = self.claimed_half_bridges();
+            claimed = claimed - self.motor_type(slot).half_bridge_claim() as u16
+                + motor_type.half_bridge_claim() as u16;
+            if claimed > self.total_half_bridge_count() {
+                return false;
+            }
+        }
+        self.write_u8(off, motor_type as u8);
+        true
+    }
+
     /// Read the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`).
     pub fn sensor_bus_addr(&self, slot: usize) -> u8 {
         reg_sensor_bus_addr(slot)
@@ -1507,7 +1687,10 @@ impl ControlTable {
     /// Validate this table as an apply candidate without mutating it.
     ///
     /// Checks, in order: per-slot sensor types are known discriminants and
-    /// inside each slot's `supported_mask` (`None` always allowed); PWM
+    /// inside each slot's `supported_mask` (`None` always allowed); per-slot
+    /// motor types are known discriminants, inside each driver slot's
+    /// capable-motor mask, claim no more half-bridges than their driver
+    /// provides, and stay within the total half-bridge budget; PWM
     /// frequency is unset (`0`) or inside `[MIN_PWM_FREQUENCY_HZ,
     /// MAX_PWM_FREQUENCY_HZ]`; position/voltage/current limits are finite
     /// and ordered; coupling mask uses only defined pair bits.
@@ -1521,6 +1704,29 @@ impl ControlTable {
             if ty != SensorType::None && (supported_mask & ty.bit()) == 0 {
                 return Err(ApplyConfigError::UnsupportedSensorType { slot, value: raw });
             }
+        }
+
+        for slot in 0..4 {
+            let raw = self.motor_type_raw(slot);
+            let ty = MotorType::try_from(raw)
+                .map_err(|_| ApplyConfigError::InvalidMotorType { slot, value: raw })?;
+            let (capable_mask, _) = self.driver_capable_motor_mask(slot);
+            if ty != MotorType::None && (capable_mask & ty.bit()) == 0 {
+                return Err(ApplyConfigError::UnsupportedMotorType { slot, value: raw });
+            }
+            let count = self.driver_half_bridge_count(slot);
+            if count > 0 && ty.half_bridge_claim() > count {
+                return Err(ApplyConfigError::MotorClaimExceedsDriver {
+                    slot,
+                    claim: ty.half_bridge_claim(),
+                    count,
+                });
+            }
+        }
+        let claimed = self.claimed_half_bridges();
+        let total = self.total_half_bridge_count();
+        if claimed > total {
+            return Err(ApplyConfigError::HalfBridgeBudgetExceeded { claimed, total });
         }
 
         let pwm = self.read_u32(REG_PWM_FREQUENCY_HZ);
@@ -1597,6 +1803,16 @@ impl ControlTable {
                 decode_slot_supported_mask(candidate.sensor_supported_mask(slot));
             if !runtime_configurable && candidate.sensor_type(slot) != self.sensor_type(slot) {
                 return Err(ApplyConfigError::LockedSensorSlot { slot });
+            }
+        }
+        // Locked driver slots are authoritative from the committed table:
+        // a candidate may not relabel a locked slot unlocked to sneak a
+        // motor-type change past the mask check.
+        for slot in 0..4 {
+            let locked = self.is_driver_slot_locked(slot)
+                || candidate.is_driver_slot_locked(slot);
+            if locked && candidate.motor_type(slot) != self.motor_type(slot) {
+                return Err(ApplyConfigError::LockedMotorSlot { slot });
             }
         }
         let generation = candidate.config_generation().wrapping_add(1);

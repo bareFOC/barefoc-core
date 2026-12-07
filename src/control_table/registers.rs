@@ -2,9 +2,11 @@
 
 pub use barefoc_registers::offsets::*;
 pub use barefoc_registers::{
-    burst_block_motor, capabilities, decode_scan_freq_hz, decode_slot_supported_mask,
-    encode_scan_freq_hz, encode_slot_supported_mask, error_flags, error_flags_ext, reg_scan_sensor,
-    reg_sensor_bus_addr, reg_sensor_supported_mask, reg_sensor_type, BurstBlock, FaultRecord,
+    burst_block_motor, capabilities, decode_driver_capable_motor_mask, decode_scan_freq_hz,
+    decode_slot_supported_mask, encode_driver_capable_motor_mask, encode_scan_freq_hz,
+    encode_slot_supported_mask, error_flags, error_flags_ext, reg_driver_capable_motor_mask,
+    reg_driver_half_bridge_count, reg_motor_type, reg_scan_sensor, reg_sensor_bus_addr,
+    reg_sensor_supported_mask, reg_sensor_type, BurstBlock, FaultRecord, MotorType,
     OperatingMode, SensorTransport, SensorType, ThermalReadings, ThermalZone,
     BURST_BLOCK_COMMAND, BURST_BLOCK_CONFIG_GENERATION, BURST_BLOCK_LIMITS_GAINS,
     BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, BURST_BLOCK_SYSTEM, BURST_BLOCK_TELEMETRY,
@@ -13,12 +15,13 @@ pub use barefoc_registers::{
     CMD_REBOOT_BOOTLOADER, CMD_RUN_CALIBRATION, CMD_SAVE_CONFIG, CMD_SCAN_SENSORS,
     CONFIG_GENERATION_LEN, CONTROL_TABLE_SIZE, CROSS_RESET_MAILBOX_TOKEN,
     DEFAULT_PWM_FREQUENCY_HZ, EEPROM_AREA_SIZE, FAULT_HISTORY_SLOTS, FAULT_RECORD_SIZE,
-    MAX_PWM_FREQUENCY_HZ, MIN_PWM_FREQUENCY_HZ, MOTOR_BANK_START, MOTOR_SLOT_SIZE,
-    RAM_AREA_SIZE, RUNTIME_PROFILE_BURST_BLOCKS, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
-    SENSOR_MASK_LOCKED_BIT, SENSOR_TYPE_AS5047P, SENSOR_TYPE_AS5048A, SENSOR_TYPE_AS5048B,
-    SENSOR_TYPE_AS5600, SENSOR_TYPE_DEFAULT, SENSOR_TYPE_GENERIC_SSI, SENSOR_TYPE_HALL,
-    SENSOR_TYPE_MA730, SENSOR_TYPE_MT6701, SENSOR_TYPE_NONE, SENSOR_TYPE_QEI,
-    SENSOR_TYPE_TMAG5273, SENSOR_TYPE_VIRTUAL, TABLE_SIZE,
+    MAX_PWM_FREQUENCY_HZ, MIN_PWM_FREQUENCY_HZ, MOTOR_BANK_START, MOTOR_MASK_LOCKED_BIT,
+    MOTOR_SLOT_SIZE, MOTOR_TYPE_BLDC, MOTOR_TYPE_DC, MOTOR_TYPE_HALF_BRIDGE_CLAIM,
+    MOTOR_TYPE_NONE, MOTOR_TYPE_STEPPER, RAM_AREA_SIZE, RUNTIME_PROFILE_BURST_BLOCKS,
+    SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS, SENSOR_MASK_LOCKED_BIT, SENSOR_TYPE_AS5047P,
+    SENSOR_TYPE_AS5048A, SENSOR_TYPE_AS5048B, SENSOR_TYPE_AS5600, SENSOR_TYPE_DEFAULT,
+    SENSOR_TYPE_GENERIC_SSI, SENSOR_TYPE_HALL, SENSOR_TYPE_MA730, SENSOR_TYPE_MT6701,
+    SENSOR_TYPE_NONE, SENSOR_TYPE_QEI, SENSOR_TYPE_TMAG5273, SENSOR_TYPE_VIRTUAL, TABLE_SIZE,
 };
 
 /// Write the cross-reset SRAM mailbox cookie (`0x5984E3FA6CA1589B`) to the specified address.
