@@ -203,6 +203,139 @@ pub fn step_supervisor(
     }
 }
 
+/// Probe ceilings derived for one calibration start (1-DOF limit discovery
+/// or a 2-DOF coupled-pair sweep).
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`
+/// (calibration probe voltage/current ceilings) together with
+/// `barefoc-core/src/kinematics/calibration/autonomous.rs`
+/// (`CalibrationConfig::effective_probe_limit`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcCalibProbePlan {
+    /// Probing current ceiling (A) to program into the calibrator config.
+    pub probe_current_a: f32,
+    /// Probing voltage ceiling (V) to program into the calibrator config.
+    pub probe_voltage_v: f32,
+    /// Effective probe magnitude in the active torque-control unit.
+    pub probe_limit: f32,
+}
+
+/// Derive the probe ceilings for a calibration start.
+///
+/// `current_limit` / `voltage_limit` are the axis limits already clamped to
+/// the board calibration envelope by the caller (for a coupled pair, the
+/// per-axis minimum of both motors). The effective probe limit mirrors
+/// `CalibrationConfig::effective_probe_limit`: with current sense it is the
+/// probed current floored at 0.05 A; in voltage fallback it is 80 % of the
+/// probed voltage floored at 0.5 V.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+pub fn plan_dc_calibration_probe(
+    current_limit: f32,
+    voltage_limit: f32,
+    has_current_sense: bool,
+    calib_max_current_a: f32,
+    calib_max_voltage_v: f32,
+) -> DcCalibProbePlan {
+    let probe_current_a = current_limit.min(calib_max_current_a);
+    let probe_voltage_v = voltage_limit.min(calib_max_voltage_v);
+    let probe_limit = if has_current_sense {
+        probe_current_a.max(0.05)
+    } else {
+        (probe_voltage_v * 0.8).min(probe_voltage_v).max(0.5)
+    };
+    DcCalibProbePlan {
+        probe_current_a,
+        probe_voltage_v,
+        probe_limit,
+    }
+}
+
+/// Runner action selected for a raw `calib_cmd` register value.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`
+/// together with `barefoc-core/src/kinematics/calibration/mod.rs`
+/// (`CalibCommand` trigger codes 1/2/7/8/9/10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DcCalibCommandAction {
+    /// No calibration transition for this command in the current state.
+    None,
+    /// Start the perimeter sweep (cmd 9 while no 2-DOF routine is active).
+    StartPerimeterSweep,
+    /// Start teach-and-trace freedrive recording (cmd 10).
+    StartFreedrive,
+    /// Abort the active 2-DOF routine (cmd 2).
+    Abort,
+    /// Reset the active 2-DOF routine (cmd 8).
+    Reset,
+    /// Finish freedrive recording and persist the traced travel (cmd 7).
+    FinishFreedrive,
+}
+
+/// Classify a raw `calib_cmd` value against the 2-DOF calibrator activity.
+///
+/// Mirrors the unified supervisor's 2-DOF command match: starts are only
+/// accepted while no star-scan / perimeter-sweep / freedrive routine is
+/// active, abort/reset only while one is active, and finish only while
+/// freedrive recording is active.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
+pub fn classify_dc_calib_command(
+    cmd: u8,
+    star_scan_active: bool,
+    perimeter_sweep_active: bool,
+    freedrive_active: bool,
+) -> DcCalibCommandAction {
+    let any_active = star_scan_active || perimeter_sweep_active || freedrive_active;
+    match cmd {
+        9 if !any_active => DcCalibCommandAction::StartPerimeterSweep,
+        10 if !any_active => DcCalibCommandAction::StartFreedrive,
+        2 if any_active => DcCalibCommandAction::Abort,
+        8 if any_active => DcCalibCommandAction::Reset,
+        7 if freedrive_active => DcCalibCommandAction::FinishFreedrive,
+        _ => DcCalibCommandAction::None,
+    }
+}
+
+/// Per-axis min/max motor-angle envelope tracked during freedrive recording.
+///
+/// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`
+/// (freedrive teach-and-trace perimeter recording).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcFreedriveTravel {
+    /// Smallest motor angle observed per axis since recording started.
+    pub min: [f32; 2],
+    /// Largest motor angle observed per axis since recording started.
+    pub max: [f32; 2],
+}
+
+impl DcFreedriveTravel {
+    /// Start tracking from the pair's initial motor angles.
+    pub const fn new(initial: [f32; 2]) -> Self {
+        Self {
+            min: initial,
+            max: initial,
+        }
+    }
+
+    /// Fold one sampled motor-angle pair into the envelope.
+    pub fn observe(&mut self, angles: [f32; 2]) {
+        for idx in 0..2 {
+            if angles[idx] < self.min[idx] {
+                self.min[idx] = angles[idx];
+            }
+            if angles[idx] > self.max[idx] {
+                self.max[idx] = angles[idx];
+            }
+        }
+    }
+
+    /// Total observed travel `[max - min]` per axis.
+    pub fn travel(&self) -> [f32; 2] {
+        [self.max[0] - self.min[0], self.max[1] - self.min[1]]
+    }
+}
+
 /// Outcome of applying a 2-DOF calibration result to the shared state.
 ///
 /// Upstream reference: `source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp`.
@@ -471,6 +604,98 @@ mod tests {
         assert!(out.disarm);
         assert_ne!(out.fault_flags & error_flags::OVERCURRENT, 0);
         assert!(!out.probe_active);
+    }
+
+    #[test]
+    fn probe_plan_clamps_to_calibration_envelope_with_current_sense() {
+        let plan = plan_dc_calibration_probe(2.0, 12.0, true, 0.5, 4.8);
+        assert_eq!(plan.probe_current_a, 0.5);
+        assert_eq!(plan.probe_voltage_v, 4.8);
+        assert_eq!(plan.probe_limit, 0.5);
+
+        let plan = plan_dc_calibration_probe(0.2, 3.0, true, 0.5, 4.8);
+        assert_eq!(plan.probe_limit, 0.2);
+
+        // Current-sense floor: a near-zero limit still probes at 0.05 A.
+        let plan = plan_dc_calibration_probe(0.0, 3.0, true, 0.5, 4.8);
+        assert_eq!(plan.probe_limit, 0.05);
+    }
+
+    #[test]
+    fn probe_plan_voltage_fallback_uses_eighty_percent_with_floor() {
+        let plan = plan_dc_calibration_probe(2.0, 12.0, false, 0.5, 4.8);
+        assert_eq!(plan.probe_current_a, 0.5);
+        assert_eq!(plan.probe_voltage_v, 4.8);
+        // (4.8 * 0.8).min(4.8).max(0.5) == 3.84
+        assert!((plan.probe_limit - 3.84).abs() < 1e-6);
+
+        // Voltage floor: tiny rails still probe at 0.5 V.
+        let plan = plan_dc_calibration_probe(2.0, 0.1, false, 0.5, 4.8);
+        assert_eq!(plan.probe_limit, 0.5);
+    }
+
+    #[test]
+    fn calib_command_classification_matches_supervisor_guards() {
+        // Starts only while idle.
+        assert_eq!(
+            classify_dc_calib_command(9, false, false, false),
+            DcCalibCommandAction::StartPerimeterSweep
+        );
+        assert_eq!(
+            classify_dc_calib_command(10, false, false, false),
+            DcCalibCommandAction::StartFreedrive
+        );
+        assert_eq!(
+            classify_dc_calib_command(9, true, false, false),
+            DcCalibCommandAction::None
+        );
+        assert_eq!(
+            classify_dc_calib_command(10, false, true, false),
+            DcCalibCommandAction::None
+        );
+        // Abort / reset only while a routine is active.
+        assert_eq!(
+            classify_dc_calib_command(2, false, true, false),
+            DcCalibCommandAction::Abort
+        );
+        assert_eq!(
+            classify_dc_calib_command(8, false, false, true),
+            DcCalibCommandAction::Reset
+        );
+        assert_eq!(
+            classify_dc_calib_command(2, false, false, false),
+            DcCalibCommandAction::None
+        );
+        // Finish only from freedrive.
+        assert_eq!(
+            classify_dc_calib_command(7, false, false, true),
+            DcCalibCommandAction::FinishFreedrive
+        );
+        assert_eq!(
+            classify_dc_calib_command(7, false, true, false),
+            DcCalibCommandAction::None
+        );
+        // 1-DOF and unknown codes are not 2-DOF actions.
+        assert_eq!(
+            classify_dc_calib_command(1, false, false, false),
+            DcCalibCommandAction::None
+        );
+        assert_eq!(
+            classify_dc_calib_command(0xFF, false, false, false),
+            DcCalibCommandAction::None
+        );
+    }
+
+    #[test]
+    fn freedrive_travel_tracks_envelope_and_span() {
+        let mut travel = DcFreedriveTravel::new([0.5, -1.0]);
+        assert_eq!(travel.travel(), [0.0, 0.0]);
+        travel.observe([1.5, -2.0]);
+        travel.observe([-0.5, 0.25]);
+        travel.observe([0.5, -1.0]);
+        assert_eq!(travel.min, [-0.5, -2.0]);
+        assert_eq!(travel.max, [1.5, 0.25]);
+        assert_eq!(travel.travel(), [2.0, 2.25]);
     }
 
     #[cfg(feature = "kinematics-2dof")]

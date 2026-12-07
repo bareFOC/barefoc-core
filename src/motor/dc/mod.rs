@@ -14,8 +14,9 @@ pub mod commissioning;
 #[cfg(feature = "kinematics-2dof")]
 pub use commissioning::{apply_calib2d_result, Calib2DApply};
 pub use commissioning::{
-    enter_calibration_probe, restore_calibration_probe, step_supervisor, DcCalibSavedMode,
-    DcProbeLimits, DcSupervisorOutput, DcSupervisorState,
+    classify_dc_calib_command, enter_calibration_probe, plan_dc_calibration_probe,
+    restore_calibration_probe, step_supervisor, DcCalibCommandAction, DcCalibProbePlan,
+    DcCalibSavedMode, DcFreedriveTravel, DcProbeLimits, DcSupervisorOutput, DcSupervisorState,
 };
 
 use core::ops::{Deref, DerefMut};
