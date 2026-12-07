@@ -43,6 +43,10 @@ magnetic-pwm-blocking = []
 # Uses a 65-entry quarter-wave LUT with linear interpolation for `sin`/`cos`
 # instead of `libm::sinf`/`cosf` on no-FPU MCUs (e.g., RP2040, PY32F072).
 fast-trig-lut = []
+# Optional Q15/Q16.16 fixed-point FOC inner loop (`math::fixed_point`)
+# for no-FPU MCUs (PY32F072, RP2040, CH32V203). Off by default; when
+# disabled the module and its LUT do not exist in the build.
+fixed-point-foc = []
 
 [lints.rust]
 unsafe_code = "allow"

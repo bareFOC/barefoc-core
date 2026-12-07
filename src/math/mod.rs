@@ -73,6 +73,8 @@
 
 pub mod cordic;
 pub mod fasthash;
+#[cfg(feature = "fixed-point-foc")]
+pub mod fixed_point;
 #[cfg(any(feature = "fast-trig-lut", feature = "kinematics-2dof"))]
 pub mod trig_lut;
 
@@ -375,23 +377,57 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
 }
 
+/// `1 / (2π)` — reciprocal used by the [`normalize_angle`] fallback to
+/// turn the division in `fmodf` into one multiply plus a `floorf`.
+///
+/// Ports the reciprocal-multiply range reduction derived from
+/// [`_normalizeAngle`](source/Arduino-FOC/src/common/foc_utils.h) in
+/// Arduino-FOC (see the OpenSpec change `optimize-foc-math-and-cordic`).
+pub const INV_2PI: f32 = 1.0 / _2PI;
+
 /// Normalize `angle` (radians) to the half-open interval `[0, 2π)`.
 ///
 /// Ports [`_normalizeAngle`](source/Arduino-FOC/src/common/foc_utils.h)
-/// from Arduino-FOC. Implementation uses `libm::fmodf`, matching
-/// upstream semantics: any remainder with the same sign as the dividend,
-/// then shifted positive when negative.
+/// from Arduino-FOC.
+///
+/// **Performance deviation (deliberate):** neither Cortex-M4F nor
+/// Cortex-M33 FPUs provide a hardware `fmodf`, so the upstream-shaped
+/// `libm::fmodf(angle, _2PI)` ran an expensive software division loop on
+/// every tick. This implementation instead uses:
+///
+/// 1. a `[-2π, 4π)` fast path — the range true for >99% of FOC ticks
+///    (electrical angles just past one turn, or small negatives) —
+///    resolved with one comparison plus an add/subtract;
+/// 2. a reciprocal-multiply fallback
+///    `angle - _2PI * floorf(angle * INV_2PI)` for multi-turn angles.
+///
+/// The returned interval and value match the old `fmodf` form within f32
+/// rounding (a final guard maps a residue that rounds up to exactly
+/// `2π` back to `0.0`, keeping the result strictly in `[0, 2π)`).
 ///
 /// Note: upstream normalises to `[0, 2π)`. Some other Arduino-FOC code
 /// expects `[-π, π]`; FOC-rs deliberately matches upstream exactly
 /// (`[0, 2π)`).
 #[inline]
 pub fn normalize_angle(angle: f32) -> f32 {
-    let a = libm::fmodf(angle, _2PI);
-    if a >= 0.0 {
-        a
+    if angle >= 0.0 && angle < _2PI {
+        return angle;
+    }
+    if angle >= _2PI && angle < (2.0 * _2PI) {
+        return angle - _2PI;
+    }
+    if angle >= -_2PI && angle < 0.0 {
+        let a = angle + _2PI;
+        return if a >= _2PI { 0.0 } else { a };
+    }
+    let a = angle - _2PI * libm::floorf(angle * INV_2PI);
+    if a >= _2PI {
+        0.0
+    } else if a < 0.0 {
+        let a = a + _2PI;
+        if a >= _2PI { 0.0 } else { a }
     } else {
-        a + _2PI
+        a
     }
 }
 
@@ -495,11 +531,36 @@ pub fn clarke(phase: PhaseCurrent) -> ABCurrent {
 /// source.
 #[inline]
 pub fn park(ab: ABCurrent, angle_el: f32) -> DQCurrent {
-    let s = libm::sinf(angle_el);
-    let c = libm::cosf(angle_el);
+    // Route through `sincos()` (never `libm::sinf`/`cosf` directly) so
+    // the `fast-trig-lut` feature is honoured on no-FPU targets
+    // (OpenSpec `optimize-foc-math-and-cordic` §1).
+    let (s, c) = sincos(angle_el);
     let d = ab.alpha * c + ab.beta * s;
     let q = ab.beta * c - ab.alpha * s;
     DQCurrent { d, q }
+}
+
+/// Inverse Park transform: rotating DQ frame → stationary αβ frame.
+///
+/// Ports the inverse-Park step of
+/// [`BLDCMotor::setPhaseVoltage`](source/Arduino-FOC/src/common/base_classes/FOCMotor.cpp)
+/// (SinePWM / SpaceVectorPWM branches) from Arduino-FOC. `angle_el` is
+/// the rotor's electrical angle in radians. The transform is
+/// amplitude-invariant:
+///
+/// ```text
+/// α = d·cos(θ) − q·sin(θ)
+/// β = d·sin(θ) + q·cos(θ)
+/// ```
+///
+/// Like [`park`], this routes through [`sincos`] so `fast-trig-lut` is
+/// never bypassed on no-FPU targets.
+#[inline]
+pub fn inv_park(dq: DQVoltage, angle_el: f32) -> ABVoltage {
+    let (s, c) = sincos(angle_el);
+    let alpha = dq.d * c - dq.q * s;
+    let beta = dq.d * s + dq.q * c;
+    ABVoltage { alpha, beta }
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +683,97 @@ mod tests {
         assert_close(normalize_angle(one_full), 0.42, 1e-5);
         let neg_one_full = -_2PI - 0.42;
         assert_close(normalize_angle(neg_one_full), _2PI - 0.42, 1e-5);
+    }
+
+    /// Reference implementation: the pre-optimization `fmodf` form.
+    fn normalize_angle_reference(angle: f32) -> f32 {
+        let a = libm::fmodf(angle, _2PI);
+        if a >= 0.0 { a } else { a + _2PI }
+    }
+
+    #[test]
+    fn normalize_angle_edge_cases_stay_in_half_open_range() {
+        for &input in &[
+            0.0_f32,
+            -0.0,
+            _2PI,
+            -_2PI,
+            2.0 * _2PI,
+            -2.0 * _2PI,
+            _PI,
+            -_PI,
+            -0.1,
+            1000.0,
+            -1000.0,
+        ] {
+            let r = normalize_angle(input);
+            assert!(
+                r >= 0.0 && r < _2PI,
+                "normalize_angle({input}) = {r} outside [0, 2π)"
+            );
+            // Angular distance to the fmodf reference (wrap-aware so a
+            // residue on the 0/2π seam compares as ~0, not ~2π).
+            let reference = normalize_angle_reference(input);
+            let mut diff = (r - reference).abs();
+            if diff > _PI {
+                diff = _2PI - diff;
+            }
+            assert!(
+                diff <= 1e-3,
+                "normalize_angle({input}) = {r}, fmodf reference {reference}, angular diff {diff}"
+            );
+        }
+        // Exact seam values.
+        assert_eq!(normalize_angle(0.0), 0.0);
+        assert_eq!(normalize_angle(_2PI), 0.0);
+        assert_eq!(normalize_angle(-_2PI), 0.0);
+        assert_eq!(normalize_angle(2.0 * _2PI), 0.0);
+    }
+
+    #[test]
+    fn normalize_angle_sweep_matches_fmodf_reference() {
+        // Dense sweep over [-1000, 1000] (spec scenario): every result
+        // must land in [0, 2π) and match the fmodf reference within
+        // 1e-3 (angular distance; f32 ULP at |angle| ~ 1000 is ~6e-5).
+        let mut angle = -1000.0_f32;
+        let mut checked = 0u32;
+        while angle <= 1000.0 {
+            let r = normalize_angle(angle);
+            assert!(
+                r >= 0.0 && r < _2PI,
+                "normalize_angle({angle}) = {r} outside [0, 2π)"
+            );
+            let reference = normalize_angle_reference(angle);
+            let mut diff = (r - reference).abs();
+            if diff > _PI {
+                diff = _2PI - diff;
+            }
+            assert!(
+                diff <= 1e-3,
+                "normalize_angle({angle}) = {r}, fmodf reference {reference}, angular diff {diff}"
+            );
+            angle += 0.37;
+            checked += 1;
+        }
+        assert!(checked > 5_000, "sweep too small: {checked} points");
+    }
+
+    #[test]
+    fn normalize_angle_fast_path_boundaries() {
+        // In-range: identity.
+        assert_eq!(normalize_angle(1.5), 1.5);
+        assert_eq!(normalize_angle(_2PI - 0.01), _2PI - 0.01);
+        // [2π, 4π): single subtraction.
+        assert_close(normalize_angle(_2PI + 0.25), 0.25, 1e-6);
+        assert_close(normalize_angle(4.0 * _PI - 0.01), _2PI - 0.01, 1e-5);
+        // [-2π, 0): single addition.
+        assert_close(normalize_angle(-0.25), _2PI - 0.25, 1e-6);
+        assert_close(normalize_angle(-_2PI + 0.01), 0.01, 1e-5);
+        // Multi-turn fallback.
+        assert_close(normalize_angle(10.0 * _2PI + 0.5), 0.5, 1e-4);
+        assert_close(normalize_angle(-10.0 * _2PI - 0.5), _2PI - 0.5, 1e-4);
+        assert_close(normalize_angle(1000.0), normalize_angle_reference(1000.0), 1e-3);
+        assert_close(normalize_angle(-1000.0), normalize_angle_reference(-1000.0), 1e-3);
     }
 
     // -----------------------------------------------------------------
@@ -905,6 +1057,49 @@ mod tests {
     }
 
     #[test]
+    fn inv_park_inverts_park() {
+        // park(inv_park(dq, θ), θ) == dq for a spread of angles.
+        let dq = DQVoltage { d: 0.8, q: -0.3 };
+        for &theta in &[0.0_f32, 0.3, _PI_2, 1.7, _2PI - 0.1, 5.9] {
+            let ab = inv_park(dq, theta);
+            let back = park(ab, theta);
+            // Tolerance follows the active trig backend: the LUT is
+            // accurate to <1e-3, libm is exact to f32 rounding.
+            #[cfg(feature = "fast-trig-lut")]
+            let tol = 2e-3;
+            #[cfg(not(feature = "fast-trig-lut"))]
+            let tol = 1e-5;
+            assert_close(back.d, dq.d, tol);
+            assert_close(back.q, dq.q, tol);
+        }
+        // θ=0: identity.
+        let ab = inv_park(dq, 0.0);
+        assert_close(ab.alpha, dq.d, 1e-6);
+        assert_close(ab.beta, dq.q, 1e-6);
+    }
+
+    #[test]
+    fn park_routes_through_sincos_dispatch() {
+        // `park` must use the central `sincos()` dispatch so the
+        // `fast-trig-lut` feature is never bypassed: with the LUT on,
+        // park() at a non-special angle must reproduce the LUT-based
+        // result bit-for-bit (same (sin, cos) pair), which a direct
+        // `libm::sinf`/`cosf` call would not.
+        let ab = ABCurrent {
+            alpha: 0.7,
+            beta: -1.3,
+        };
+        let theta = 1.2345_f32;
+        let (s, c) = sincos(theta);
+        let dq = park(ab, theta);
+        assert_close(dq.d, ab.alpha * c + ab.beta * s, 0.0);
+        assert_close(dq.q, ab.beta * c - ab.alpha * s, 0.0);
+        let ab2 = inv_park(dq, theta);
+        assert_close(ab2.alpha, dq.d * c - dq.q * s, 0.0);
+        assert_close(ab2.beta, dq.d * s + dq.q * c, 0.0);
+    }
+
+    #[test]
     fn park_is_orthogonal() {
         // For any αβ of magnitude R, Park produces a DQ vector of
         // the same magnitude R (orthogonal rotation preserves
@@ -914,11 +1109,17 @@ mod tests {
             beta: -0.4,
         };
         let r = sqrt(ab.alpha * ab.alpha + ab.beta * ab.beta);
+        // Tolerance follows the active trig backend (LUT error <1e-3
+        // perturbs the preserved magnitude at the same order).
+        #[cfg(feature = "fast-trig-lut")]
+        let tol = 2e-3;
+        #[cfg(not(feature = "fast-trig-lut"))]
+        let tol = 1e-5;
         // Try several angles.
         for &theta in &[0.0_f32, 0.3, _PI_2, 1.7, _2PI - 0.1] {
             let dq = park(ab, theta);
             let r_after = sqrt(dq.d * dq.d + dq.q * dq.q);
-            assert_close(r_after, r, 1e-5);
+            assert_close(r_after, r, tol);
         }
     }
 }

@@ -3,7 +3,7 @@
 //! Used when the `fast-trig-lut` feature is enabled on no-FPU targets
 //! (e.g. RP2040 Cortex-M0+, PY32F072 Cortex-M0+).
 
-use super::{_2PI, _PI, _PI_2};
+use super::{normalize_angle, _PI, _PI_2};
 
 /// 65-entry quarter-wave sine table over `[0, pi/2]` (`sin(i * pi / 128)` for `i in 0..=64`).
 const QUARTER_SIN_LUT: [f32; 65] = [
@@ -21,11 +21,9 @@ const QUARTER_SIN_LUT: [f32; 65] = [
 /// Fast sine approximation using a 65-entry quarter-wave LUT and linear interpolation.
 #[inline]
 pub fn sin_lut(a: f32) -> f32 {
-    // Wrap into [0, 2*PI)
-    let mut x = a % _2PI;
-    if x < 0.0 {
-        x += _2PI;
-    }
+    // Wrap into [0, 2*PI) via the shared fast range reduction (no
+    // `f32 %` software division; see `normalize_angle`).
+    let mut x = normalize_angle(a);
 
     // Fold into [0, PI] with sign
     let sign = if x >= _PI {

@@ -311,8 +311,9 @@ pub trait CurrentSense {
         // `_sincos(motor_electrical_angle, &st, &ct)` and
         // uses ct = cos, st = sin.)
         let sign = if angle_el != 0.0 {
-            let s = libm::sinf(angle_el);
-            let c = libm::cosf(angle_el);
+            // Route through `math::sincos` so `fast-trig-lut` is never
+            // bypassed (OpenSpec `optimize-foc-math-and-cordic` §1).
+            let (s, c) = math::sincos(angle_el);
             if ab.beta * c - ab.alpha * s > 0.0 {
                 1.0
             } else {

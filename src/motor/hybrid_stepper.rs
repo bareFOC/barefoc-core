@@ -255,9 +255,12 @@ where
     // set_phase_voltage — port of HybridStepperMotor.cpp L135-176
     // -----------------------------------------------------------------
     fn set_phase_voltage(&mut self, uq: f32, ud: f32, angle_el: f32) {
-        let (_sa, ca) = math::sincos(angle_el);
-        let mut ua = ca * ud - _sa * uq;
-        let mut ub = _sa * ud + ca * uq;
+        let ab = math::inv_park(
+            crate::math::DQVoltage { d: ud, q: uq },
+            angle_el,
+        );
+        let mut ua = ab.alpha;
+        let mut ub = ab.beta;
         // The 2-phase compute (above) is identical to the
         // stepper path. The C phase is what makes this a
         // hybrid: it carries the mid-rail bias (SinePWM)

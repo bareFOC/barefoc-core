@@ -232,9 +232,12 @@ where
         // directly to the two phase voltages. No
         // centering, no modulation strategy — pure
         // sinusoidal 2-phase drive.
-        let (_sa, ca) = math::sincos(angle_el);
-        let ualpha = ca * ud - _sa * uq;
-        let ubeta = _sa * ud + ca * uq;
+        let ab = math::inv_park(
+            crate::math::DQVoltage { d: ud, q: uq },
+            angle_el,
+        );
+        let ualpha = ab.alpha;
+        let ubeta = ab.beta;
         self.cfg_mut().Ualpha = ualpha;
         self.cfg_mut().Ubeta = ubeta;
         if let Some(d) = self.driver_mut().as_mut() {

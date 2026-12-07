@@ -33,7 +33,7 @@
 
 use crate::common::time::Clock;
 use crate::control_table::ControlTable;
-use crate::math::{self, _2PI, _PI_6, _SQRT3, _SQRT3_2, _HIGH_IMPEDANCE, DQCurrent};
+use crate::math::{self, _2PI, _PI_6, _SQRT3, _SQRT3_2, _HIGH_IMPEDANCE, DQCurrent, DQVoltage};
 use crate::motor::base::{FOCMotor, MotorConfig};
 use crate::motor::enums::{
     FOCMotorStatus, FOCModulationType, MotionControlType, TorqueControlType,
@@ -533,9 +533,9 @@ where
             FOCModulationType::SinePWM
             | FOCModulationType::SpaceVectorPWM => {
                 // Inverse Park + Clarke transforms.
-                let (_sa, ca) = math::sincos(angle_el);
-                let ualpha = ca * ud - _sa * uq;
-                let ubeta = _sa * ud + ca * uq;
+                let ab = math::inv_park(DQVoltage { d: ud, q: uq }, angle_el);
+                let ualpha = ab.alpha;
+                let ubeta = ab.beta;
                 // Persist the αβ voltages on the config so the
                 // user can read them for telemetry. Upstream
                 // sets these in the same branch (only the
