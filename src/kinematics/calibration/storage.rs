@@ -3,6 +3,7 @@
 //! Provides a 64-byte quadword-aligned configuration structure with CRC32 integrity
 //! checking for non-volatile flash memory storage.
 
+use bare_commons::crc::crc32_ieee;
 use crate::kinematics::assembly::TopologyConfig;
 
 /// Magic signature for BareFOC kinematics configuration block ("BFOC").
@@ -88,7 +89,7 @@ impl FlashCalibrationData {
     /// Compute standard CRC32 over the first 60 bytes of the structure.
     pub fn compute_checksum(&self) -> u32 {
         let bytes = self.to_bytes_raw();
-        crc32(&bytes[..60])
+        crc32_ieee(&bytes[..60])
     }
 
     /// Validate structure integrity (magic, version, and checksum).
@@ -254,18 +255,3 @@ pub fn load_from_flash(bytes: &[u8]) -> Result<FlashCalibrationData, StorageErro
     FlashCalibrationData::load_from_flash(bytes)
 }
 
-/// Standard IEEE 802.3 CRC32 calculation.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
