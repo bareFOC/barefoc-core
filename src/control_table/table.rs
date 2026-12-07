@@ -114,6 +114,22 @@ pub struct ControlTable {
     adrc_b0: [f32; 4],
     /// Per-joint ADRC symmetric output limit (`0` = unlimited).
     adrc_limit: [f32; 4],
+    /// Raw HIL telemetry (`SampleTimestampUs`, extended `0x2A8`): MCU µs
+    /// timestamp of the latest control-loop sample.
+    sample_timestamp_us: u32,
+    /// Raw HIL telemetry (`SampleLoopTimeUs`, extended `0x2AC`): measured
+    /// duration of that tick (µs); mirrored into the in-table
+    /// `REG_LOOP_TIME_US` (`0x1D0`) by [`Self::set_raw_telemetry`].
+    sample_loop_time_us: u16,
+    /// Raw HIL telemetry (`RawSensorAngle`, extended `0x2B0`): raw sensor
+    /// angle in `[0, 2π)` before offset/direction transforms.
+    raw_sensor_angle: f32,
+    /// Raw HIL telemetry (`PhaseCurrentA`, extended `0x2B4`).
+    phase_current_a: f32,
+    /// Raw HIL telemetry (`PhaseCurrentB`, extended `0x2B8`).
+    phase_current_b: f32,
+    /// Raw HIL telemetry (`PhaseCurrentC`, extended `0x2BC`).
+    phase_current_c: f32,
 }
 
 /// Default driver-slot state before BSP seeding: every motor type capable,
@@ -134,6 +150,12 @@ impl Default for ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            sample_timestamp_us: 0,
+            sample_loop_time_us: 0,
+            raw_sensor_angle: 0.0,
+            phase_current_a: f32::NAN,
+            phase_current_b: f32::NAN,
+            phase_current_c: f32::NAN,
         };
         table.load_factory_defaults();
         table
@@ -168,6 +190,12 @@ impl ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            sample_timestamp_us: 0,
+            sample_loop_time_us: 0,
+            raw_sensor_angle: 0.0,
+            phase_current_a: f32::NAN,
+            phase_current_b: f32::NAN,
+            phase_current_c: f32::NAN,
         }
     }
 
@@ -190,6 +218,15 @@ impl ControlTable {
         self.adrc_omega_o = [DEFAULT_ADRC_OMEGA_O; 4];
         self.adrc_b0 = [DEFAULT_ADRC_B0; 4];
         self.adrc_limit = [DEFAULT_ADRC_LIMIT; 4];
+        // Raw HIL telemetry resets with the table: unequipped phase
+        // currents report NAN, the raw angle starts at 0.0 (the
+        // documented no-sensor value).
+        self.sample_timestamp_us = 0;
+        self.sample_loop_time_us = 0;
+        self.raw_sensor_angle = 0.0;
+        self.phase_current_a = f32::NAN;
+        self.phase_current_b = f32::NAN;
+        self.phase_current_c = f32::NAN;
 
         // EEPROM Identification
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
@@ -1785,6 +1822,124 @@ impl ControlTable {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Raw diagnostic telemetry (extended MultiBus space `0x2A8..0x2C0`,
+    // see `barefoc-registers`): read-only HIL diagnostics published by
+    // the firmware runner each control tick. Like the driver masks and
+    // ADRC gains these live out-of-band in dedicated fields (the 512-byte
+    // table has no contiguous free span), served read-only by the
+    // MultiBus profile. They are diagnostic only: never staged through
+    // the transactional `CMD_APPLY_CONFIG` path, never persisted.
+    // -----------------------------------------------------------------------
+
+    /// MCU microsecond timestamp of the latest control-loop sample
+    /// (`SampleTimestampUs`, `0x2A8`).
+    pub fn sample_timestamp_us(&self) -> u32 {
+        self.sample_timestamp_us
+    }
+
+    /// Set `SampleTimestampUs` (firmware-only; RO on the bus).
+    pub fn set_sample_timestamp_us(&mut self, val: u32) {
+        self.sample_timestamp_us = val;
+    }
+
+    /// Measured duration of the latest tick in µs (`SampleLoopTimeUs`,
+    /// `0x2AC`); mirrors the in-table `REG_LOOP_TIME_US` (`0x1D0`).
+    pub fn sample_loop_time_us(&self) -> u16 {
+        self.sample_loop_time_us
+    }
+
+    /// Set `SampleLoopTimeUs` and mirror it into `REG_LOOP_TIME_US`
+    /// (firmware-only; RO on the bus).
+    pub fn set_sample_loop_time_us(&mut self, val: u16) {
+        self.sample_loop_time_us = val;
+        self.write_u16(REG_LOOP_TIME_US, val);
+    }
+
+    /// Uncalibrated raw sensor angle in `[0, 2π)` (`RawSensorAngle`,
+    /// `0x2B0`): the `Sensor::get_sensor_angle` read-path value before
+    /// `zero_angle` / `sensor_dir` transforms. `0.0` when no sensor is
+    /// fitted or readable.
+    pub fn raw_sensor_angle(&self) -> f32 {
+        self.raw_sensor_angle
+    }
+
+    /// Set `RawSensorAngle` (firmware-only; RO on the bus).
+    pub fn set_raw_sensor_angle(&mut self, val: f32) {
+        self.raw_sensor_angle = val;
+    }
+
+    /// Measured phase-A current in amperes (`PhaseCurrentA`, `0x2B4`);
+    /// `f32::NAN` when no current sensing is equipped.
+    pub fn phase_current_a(&self) -> f32 {
+        self.phase_current_a
+    }
+
+    /// Set `PhaseCurrentA` (firmware-only; RO on the bus).
+    pub fn set_phase_current_a(&mut self, val: f32) {
+        self.phase_current_a = val;
+    }
+
+    /// Measured phase-B current in amperes (`PhaseCurrentB`, `0x2B8`);
+    /// `f32::NAN` when no current sensing is equipped.
+    pub fn phase_current_b(&self) -> f32 {
+        self.phase_current_b
+    }
+
+    /// Set `PhaseCurrentB` (firmware-only; RO on the bus).
+    pub fn set_phase_current_b(&mut self, val: f32) {
+        self.phase_current_b = val;
+    }
+
+    /// Measured phase-C current in amperes (`PhaseCurrentC`, `0x2BC`);
+    /// `f32::NAN` when no current sensing is equipped.
+    pub fn phase_current_c(&self) -> f32 {
+        self.phase_current_c
+    }
+
+    /// Set `PhaseCurrentC` (firmware-only; RO on the bus).
+    pub fn set_phase_current_c(&mut self, val: f32) {
+        self.phase_current_c = val;
+    }
+
+    /// Publish one tick of raw HIL telemetry atomically (timestamp +
+    /// loop time + raw angle + phase currents) without altering any
+    /// other register — in particular `PresentPosition` is untouched.
+    ///
+    /// Upstream reference: there is no upstream SimpleFOC equivalent; the
+    /// frame mirrors the synchronized sampling contract of the HIL
+    /// harness (`SampleTimestampUs`/`LoopTimeUs`/`RawSensorAngle`/
+    /// `PhaseCurrentA/B/C` in `barefoc-registers`).
+    pub fn set_raw_telemetry(
+        &mut self,
+        timestamp_us: u32,
+        loop_time_us: u16,
+        raw_sensor_angle: f32,
+        phase_current_a: f32,
+        phase_current_b: f32,
+        phase_current_c: f32,
+    ) {
+        self.set_sample_timestamp_us(timestamp_us);
+        self.set_sample_loop_time_us(loop_time_us);
+        self.set_raw_sensor_angle(raw_sensor_angle);
+        self.set_phase_current_a(phase_current_a);
+        self.set_phase_current_b(phase_current_b);
+        self.set_phase_current_c(phase_current_c);
+    }
+
+    /// Encode the raw HIL telemetry block (`0x2A8..0x2C0`, 24 bytes LE,
+    /// `0x2AE..0x2B0` reserved padding zeroed) for one burst read.
+    pub fn hil_telemetry_bytes(&self) -> [u8; HIL_TELEMETRY_LEN] {
+        let mut out = [0u8; HIL_TELEMETRY_LEN];
+        out[0..4].copy_from_slice(&self.sample_timestamp_us.to_le_bytes());
+        out[4..6].copy_from_slice(&self.sample_loop_time_us.to_le_bytes());
+        out[8..12].copy_from_slice(&self.raw_sensor_angle.to_le_bytes());
+        out[12..16].copy_from_slice(&self.phase_current_a.to_le_bytes());
+        out[16..20].copy_from_slice(&self.phase_current_b.to_le_bytes());
+        out[20..24].copy_from_slice(&self.phase_current_c.to_le_bytes());
+        out
+    }
+
     /// Read the runtime sensor bus address (7-bit I2C address or SPI CS index) for `slot` (`0..4`).
     pub fn sensor_bus_addr(&self, slot: usize) -> u8 {
         reg_sensor_bus_addr(slot)
@@ -2346,9 +2501,11 @@ impl ControlTable {
     pub fn loop_time_us(&self) -> u16 {
         self.read_u16(REG_LOOP_TIME_US)
     }
-    /// Write latest control-loop execution time (µs) to `0x1D0`.
+    /// Write latest control-loop execution time (µs) to `0x1D0`
+    /// (mirrored into the extended `SampleLoopTimeUs` at `0x2AC`).
     pub fn set_loop_time_us(&mut self, val: u16) {
         self.write_u16(REG_LOOP_TIME_US, val);
+        self.sample_loop_time_us = val;
     }
 
     /// Read maximum observed loop jitter (µs) from `0x1D2`.

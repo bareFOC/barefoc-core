@@ -564,6 +564,29 @@ pub trait Sensor<C: Clock> {
         self.base().angle_prev
     }
 
+    /// Raw pre-calibration sensor angle in `[0, 2π)` from the most
+    /// recent [`update`](Sensor::update) call — i.e. the value
+    /// `get_sensor_angle()` returned on the hardware read path,
+    /// before any `zero_angle` / `sensor_dir` transform the motor
+    /// applies on top of it.
+    ///
+    /// Ports the read-path value of upstream
+    /// [`Sensor::getSensorAngle`](source/Arduino-FOC/src/common/base_classes/Sensor.h)
+    /// as latched by `Sensor::update`
+    /// ([`Sensor.cpp`](source/Arduino-FOC/src/common/base_classes/Sensor.cpp));
+    /// there is no upstream accessor because upstream returns the raw
+    /// value directly from `getSensorAngle()` and transforms it in
+    /// `FOCMotor`. The HIL harness publishes this value in the
+    /// `RawSensorAngle` register (`barefoc-registers`) so polarity /
+    /// offset regressions are visible without disturbing
+    /// `PresentPosition`. Never performs a bus transaction: it only
+    /// reads the latched [`SensorBase::angle_prev`], so it is safe to
+    /// call from the control-loop publish path. `0.0` until the first
+    /// successful `update()`.
+    fn raw_sensor_angle(&self) -> f32 {
+        self.base().angle_prev
+    }
+
     /// Unwrapped angle (radians), including full rotations.
     /// Equivalent to `full_rotations * 2π + angle_prev`.
     ///
@@ -905,6 +928,24 @@ mod tests {
     // -----------------------------------------------------------------
     // Sensor::get_angle — full-rotation accumulation
     // -----------------------------------------------------------------
+    #[test]
+    fn raw_sensor_angle_latches_read_path_value() {
+        // HIL RawSensorAngle: the pre-offset/pre-direction latch from
+        // update(), with no extra bus read and 0.0 before any update.
+        let clock = MockClock::new();
+        let mut s = MockSensor::new(1.25);
+        assert_eq!(s.raw_sensor_angle(), 0.0);
+        s.update(&clock);
+        assert_eq!(s.raw_sensor_angle(), 1.25);
+        assert_eq!(s.raw_sensor_angle(), s.get_mechanical_angle());
+        // Staging a new hardware angle without update() must not leak
+        // into the latched raw value.
+        s.set_angle(4.0);
+        assert_eq!(s.raw_sensor_angle(), 1.25);
+        s.update(&clock);
+        assert_eq!(s.raw_sensor_angle(), 4.0);
+    }
+
     #[test]
     fn get_angle_unwraps_full_rotations() {
         let clock = MockClock::new();

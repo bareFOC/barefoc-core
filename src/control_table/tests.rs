@@ -1514,3 +1514,57 @@ use super::*;
         assert_eq!(table.config_generation(), 0);
         assert_eq!(table.poll_apply_config(), None);
     }
+
+    #[test]
+    fn test_raw_hil_telemetry_round_trip_and_present_position_untouched() {
+        // automated-hil-test-harness: set_raw_telemetry publishes one tick
+        // of diagnostics without altering PresentPosition or config.
+        let mut table = ControlTable::new();
+        table.set_present_position(1.25);
+        let gen = table.config_generation();
+
+        // Defaults: unequipped phase currents are NAN, raw angle 0.0.
+        assert!(table.phase_current_a().is_nan());
+        assert!(table.phase_current_b().is_nan());
+        assert!(table.phase_current_c().is_nan());
+        assert_eq!(table.raw_sensor_angle(), 0.0);
+        assert_eq!(table.sample_timestamp_us(), 0);
+        assert_eq!(table.sample_loop_time_us(), 0);
+
+        table.set_raw_telemetry(123_456, 87, 2.5, 0.4, -0.2, 0.1);
+        assert_eq!(table.sample_timestamp_us(), 123_456);
+        assert_eq!(table.sample_loop_time_us(), 87);
+        // Mirrored into the legacy in-table LoopTimeUs (0x1D0).
+        assert_eq!(table.loop_time_us(), 87);
+        assert_eq!(table.raw_sensor_angle(), 2.5);
+        assert_eq!(table.phase_current_a(), 0.4);
+        assert_eq!(table.phase_current_b(), -0.2);
+        assert_eq!(table.phase_current_c(), 0.1);
+        // PresentPosition and transactional apply are untouched.
+        assert_eq!(table.present_position(), 1.25);
+        assert_eq!(table.config_generation(), gen);
+        assert_eq!(table.validate_config(), Ok(()));
+
+        // Burst encoding: 24 bytes LE at the extended block, padding zero.
+        let bytes = table.hil_telemetry_bytes();
+        assert_eq!(bytes.len(), HIL_TELEMETRY_LEN);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 123_456);
+        assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()), 87);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2.5);
+        assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0.4);
+        assert_eq!(f32::from_le_bytes(bytes[20..24].try_into().unwrap()), 0.1);
+        assert_eq!(REG_SAMPLE_TIMESTAMP_US, REG_HIL_TELEMETRY_BASE);
+        assert_eq!(REG_HIL_TELEMETRY_END, CONTROL_TABLE_EXTENDED_SIZE);
+
+        // Legacy setter mirrors back into the extended field.
+        table.set_loop_time_us(42);
+        assert_eq!(table.sample_loop_time_us(), 42);
+        assert_eq!(table.loop_time_us(), 42);
+
+        // Factory reset restores unequipped defaults.
+        table.load_factory_defaults();
+        assert!(table.phase_current_a().is_nan());
+        assert_eq!(table.raw_sensor_angle(), 0.0);
+        assert_eq!(table.sample_timestamp_us(), 0);
+    }
