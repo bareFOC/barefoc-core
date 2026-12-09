@@ -173,6 +173,11 @@ pub struct BemfZeroCrossDetector {
     pre_count: u8,
     /// Consecutive neutral-band samples (handover-at-null arming path).
     neutral_count: u8,
+    /// Neutral-band arming is a one-shot handover allowance: true from
+    /// `reset()` until the first sector advance. Demag recovery snaps
+    /// through the neutral band at every commutation, so permanent
+    /// neutral arming would let flyback ringing arm/fire falsely.
+    allow_neutral_arm: bool,
 }
 
 impl BemfZeroCrossDetector {
@@ -193,6 +198,7 @@ impl BemfZeroCrossDetector {
             armed: false,
             pre_count: 0,
             neutral_count: 0,
+            allow_neutral_arm: false,
         }
     }
 
@@ -211,6 +217,7 @@ impl BemfZeroCrossDetector {
         self.armed = false;
         self.pre_count = 0;
         self.neutral_count = 0;
+        self.allow_neutral_arm = true;
     }
 
     /// Returns the active 6-step sector (`0..6`).
@@ -385,20 +392,20 @@ impl BemfZeroCrossDetector {
             // enters the neutral band, so it stays blocked.
             self.pre_count = 0;
             self.neutral_count = self.neutral_count.saturating_add(1);
-            if self.neutral_count >= 2 {
+            if self.neutral_count >= 2 && self.allow_neutral_arm {
                 self.armed = true;
             }
         } else {
             self.neutral_count = 0;
         }
 
-        // Blanking gates confirmation unless CSA demag-armed, or the signal
-        // was pre-armed and has now genuinely crossed: an armed crossing
-        // during blanking is a real ZC (the pre-side was observed first),
-        // and confirming it at the true crossing keeps the interval EMA
-        // locked to rotor spacing instead of blanking expiry. A biased
-        // post-side signal never arms, so it stays gated here.
-        if elapsed_us < blanking_us && !csa_armed && !(self.armed && crossed) {
+        // Blanking strictly gates confirmation (CSA demag arming aside):
+        // demag flyback snaps through the neutral band inside blanking,
+        // and an armed crossing must still wait out the window. (An
+        // earlier armed+crossed bypass existed to keep interval EMA
+        // locked while the SIL FLOAT_IDX bug skewed spacing; with that
+        // fixed, strict blanking passes SIL — verified 2026-12-09.)
+        if elapsed_us < blanking_us && !csa_armed {
             self.consecutive_match_count = 0;
             return BemfStepEvent::None;
         }
@@ -451,6 +458,7 @@ impl BemfZeroCrossDetector {
         self.armed = false;
         self.pre_count = 0;
         self.neutral_count = 0;
+        self.allow_neutral_arm = false;
     }
 }
 
