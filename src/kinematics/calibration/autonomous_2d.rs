@@ -1617,8 +1617,11 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 self.seek_last_us = now;
                 let rate = self.config.sweep_velocity.max(0.2);
                 self.seek_theta += rate * dt;
-                let ct = crate::math::trig_lut::cos_lut(self.seek_theta);
-                let st = crate::math::trig_lut::sin_lut(self.seek_theta);
+                // Offset by 45 deg so SeekEdge/ChordDrive start along a balanced
+                // diagonal where both coupled motors share drive above stiction.
+                let seek_ang = self.seek_theta + core::f32::consts::FRAC_PI_4;
+                let ct = crate::math::trig_lut::cos_lut(seek_ang);
+                let st = crate::math::trig_lut::sin_lut(seek_ang);
                 let drive = [lim * ct, lim * st];
                 Self::drive_pair(m1, m2, drive, clock);
 
