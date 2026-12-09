@@ -1113,7 +1113,12 @@ mod tests {
 
         // Sector 0 (forward) expects a falling edge; feed a value below -hyst.
         // After `filter_samples` matches the detector confirms one zero-crossing.
+        // Pre-crossing arming: observe the pre-side (+hyst) first.
         let mut now = 1_000u64;
+        for _ in 0..2 {
+            obs.step_bemf(now, 1.0, 0.0, 0.0);
+            now += 1_000;
+        }
         for _ in 0..3 {
             obs.step_bemf(now, -1.0, 0.0, 0.0);
             now += 1_000;
@@ -1162,6 +1167,10 @@ mod tests {
         });
         obs.reset(1.0, 0.0); // theta_hat = 1.0 rad, omega_hat = 0
         let mut now = 1_000u64;
+        for _ in 0..2 {
+            obs.step_bemf(now, 1.0, 0.0, 0.0); // pre-crossing side (arming)
+            now += 1_000;
+        }
         for _ in 0..3 {
             obs.step_bemf(now, -1.0, 0.0, 0.0); // sector 0, falling edge
             now += 1_000;
@@ -1185,6 +1194,10 @@ mod tests {
         });
         obs2.reset(1.0, 0.0);
         now = 1_000;
+        for _ in 0..2 {
+            obs2.step_bemf(now, 1.0, 0.0, 0.0);
+            now += 1_000;
+        }
         for _ in 0..3 {
             obs2.step_bemf(now, -1.0, 0.0, 0.0);
             now += 1_000;
@@ -1219,6 +1232,10 @@ mod tests {
         });
         obs.reset(0.0, 0.0);
         let mut now = 1_000u64;
+        for _ in 0..2 {
+            obs.step_bemf(now, 1.0, 0.0, 0.0); // pre-crossing side (arming)
+            now += 1_000;
+        }
         for _ in 0..3 {
             obs.step_bemf(now, -1.0, 0.0, 0.0); // sector 0, falling edge
             now += 1_000;
@@ -1243,6 +1260,10 @@ mod tests {
         });
         obs2.reset(0.0, 0.0);
         now = 1_000;
+        for _ in 0..2 {
+            obs2.step_bemf(now, 1.0, 0.0, 0.0);
+            now += 1_000;
+        }
         for _ in 0..3 {
             obs2.step_bemf(now, -1.0, 0.0, 0.0);
             now += 1_000;

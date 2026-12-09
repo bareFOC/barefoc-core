@@ -164,6 +164,15 @@ pub struct BemfZeroCrossDetector {
     blind_retry_count: u8,
     faulted: bool,
     zc_count: u32,
+    /// Latched once the pre-crossing side has been observed in this sector.
+    /// A zero-crossing can only fire after arming, so a biased/stuck `diff`
+    /// that is already past the threshold when blanking expires can never
+    /// masquerade as a valid ZC (blanking relaxation-oscillator guard).
+    armed: bool,
+    /// Consecutive pre-side samples observed since blanking ended.
+    pre_count: u8,
+    /// Consecutive neutral-band samples (handover-at-null arming path).
+    neutral_count: u8,
 }
 
 impl BemfZeroCrossDetector {
@@ -181,6 +190,9 @@ impl BemfZeroCrossDetector {
             blind_retry_count: 0,
             faulted: false,
             zc_count: 0,
+            armed: false,
+            pre_count: 0,
+            neutral_count: 0,
         }
     }
 
@@ -196,6 +208,9 @@ impl BemfZeroCrossDetector {
         self.blind_retry_count = 0;
         self.faulted = false;
         self.zc_count = 0;
+        self.armed = false;
+        self.pre_count = 0;
+        self.neutral_count = 0;
     }
 
     /// Returns the active 6-step sector (`0..6`).
@@ -232,6 +247,13 @@ impl BemfZeroCrossDetector {
     #[inline]
     pub fn zc_count(&self) -> u32 {
         self.zc_count
+    }
+
+    /// Returns whether the detector has observed the pre-crossing side in
+    /// the current sector and may fire on the next confirmed crossing.
+    #[inline]
+    pub fn zc_armed(&self) -> bool {
+        self.armed
     }
 
     /// Returns the electrical angle (radians in `[0, 2π)`) corresponding to the current sector center.
@@ -328,11 +350,6 @@ impl BemfZeroCrossDetector {
             _ => false,
         };
 
-        if elapsed_us < blanking_us && !csa_armed {
-            self.consecutive_match_count = 0;
-            return BemfStepEvent::None;
-        }
-
         let diff = phase_voltage - common_voltage;
         let hyst = libm::fabsf(self.config.hysteresis_v);
         let crossed = match self.expected_edge() {
@@ -340,7 +357,53 @@ impl BemfZeroCrossDetector {
             BemfEdge::Rising => diff > hyst,
         };
 
-        if crossed {
+        // Pre-crossing arming: the detector must first observe the signal
+        // cleanly on the pre-crossing side (2 consecutive samples) in this
+        // sector before any post-crossing sample may count toward a ZC.
+        // Without this, a biased diff that is already past threshold when
+        // blanking expires confirms instantly, closing a blanking-driven
+        // relaxation oscillator whose frequency is set by blanking +
+        // confirmation lag rather than by the rotor (bench-verified
+        // 2026-12-09: fake ~275 elec rad/s lock with rotor stationary).
+        // Observation runs during blanking too: the real BEMF sits on the
+        // pre-side for the first half-sector, so arming is normally already
+        // latched by the time blanking expires.
+        let pre_side = match self.expected_edge() {
+            BemfEdge::Falling => diff > hyst,
+            BemfEdge::Rising => diff < -hyst,
+        };
+        if pre_side {
+            self.pre_count = self.pre_count.saturating_add(1);
+            self.neutral_count = 0;
+            if self.pre_count >= 2 {
+                self.armed = true;
+            }
+        } else if !crossed {
+            // Neutral-band traversal also arms: handover seeds the detector
+            // near a zero-crossing (diff ~ 0), where no pre-side sample
+            // exists yet in this sector. A constant-bias fake signal never
+            // enters the neutral band, so it stays blocked.
+            self.pre_count = 0;
+            self.neutral_count = self.neutral_count.saturating_add(1);
+            if self.neutral_count >= 2 {
+                self.armed = true;
+            }
+        } else {
+            self.neutral_count = 0;
+        }
+
+        // Blanking gates confirmation unless CSA demag-armed, or the signal
+        // was pre-armed and has now genuinely crossed: an armed crossing
+        // during blanking is a real ZC (the pre-side was observed first),
+        // and confirming it at the true crossing keeps the interval EMA
+        // locked to rotor spacing instead of blanking expiry. A biased
+        // post-side signal never arms, so it stays gated here.
+        if elapsed_us < blanking_us && !csa_armed && !(self.armed && crossed) {
+            self.consecutive_match_count = 0;
+            return BemfStepEvent::None;
+        }
+
+        if crossed && self.armed {
             self.consecutive_match_count = self.consecutive_match_count.saturating_add(1);
             if self.consecutive_match_count >= self.config.filter_samples.max(1) {
                 self.blind_retry_count = 0;
@@ -385,6 +448,9 @@ impl BemfZeroCrossDetector {
         self.last_commutation_us = now_us;
         self.scheduled_commutation_us = None;
         self.consecutive_match_count = 0;
+        self.armed = false;
+        self.pre_count = 0;
+        self.neutral_count = 0;
     }
 }
 
@@ -1629,6 +1695,46 @@ mod tests {
     }
 
     #[test]
+    fn bemf_detector_requires_pre_crossing_arm() {
+        // Regression test (2026-12-09 bench): a diff already past threshold
+        // when blanking ends must NOT confirm a ZC — that closes a blanking
+        // relaxation oscillator independent of the rotor. The detector may
+        // only fire after observing the pre-crossing side in this sector.
+        let cfg = BemfConfig {
+            blanking_fraction: 0.0,
+            min_blanking_us: 0,
+            filter_samples: 2,
+            interval_ema_alpha: 0.5,
+            timing_advance_deg: 0.0,
+            bemf_timeout_us: 1_000_000,
+            max_blind_retries: 6,
+            hysteresis_v: 0.02,
+            initial_commutation_interval_us: 2_000,
+            csa_demag_arming_enabled: false,
+            i_zero_thresh_a: 0.15,
+        };
+        let mut det = BemfZeroCrossDetector::new(cfg);
+        det.reset(0, true, 0, 2_000);
+        // Sector 0 forward expects Falling: crossed = diff < -0.02.
+        // Stuck post-crossing diff from sector start: never arms, never fires.
+        for t in (100..=2_000).step_by(100) {
+            assert_eq!(det.update_sample_with_current(t, Some((-0.1, 0.0)), None), BemfStepEvent::None);
+        }
+        assert_eq!(det.zc_count(), 0);
+        assert!(!det.zc_armed());
+
+        // Observe pre-crossing side (diff > +0.02) twice -> armed.
+        assert_eq!(det.update_sample_with_current(2_100, Some((0.1, 0.0)), None), BemfStepEvent::None);
+        assert_eq!(det.update_sample_with_current(2_200, Some((0.1, 0.0)), None), BemfStepEvent::None);
+        assert!(det.zc_armed());
+
+        // Now the falling crossing confirms (2 samples) and schedules.
+        assert_eq!(det.update_sample_with_current(2_300, Some((-0.1, 0.0)), None), BemfStepEvent::None);
+        assert_eq!(det.update_sample_with_current(2_400, Some((-0.1, 0.0)), None), BemfStepEvent::None);
+        assert_eq!(det.zc_count(), 1);
+    }
+
+    #[test]
     fn bemf_detector_ignores_blanking_noise_and_advances_at_30_deg() {
         let cfg = BemfConfig {
             blanking_fraction: 0.25,
@@ -1848,13 +1954,16 @@ mod tests {
         let mut det = BemfZeroCrossDetector::new(cfg);
         det.reset(0, true, 0, 10_000);
 
-        // Sector 0 forward expects Falling: phase below common.
-        // Inside the 5 ms blanking window a fixed timer would stay silent.
-        let _ = det.update_sample_with_current(1_000, Some((1.0, 2.0)), Some(0.9));
+        // Sector 0 forward expects Falling: pre-side is phase above common.
+        // Inside the 5 ms blanking window a fixed timer would stay silent,
+        // but pre-crossing arming still observes the pre-side samples.
+        let _ = det.update_sample_with_current(1_000, Some((3.0, 2.0)), Some(0.9));
+        let _ = det.update_sample_with_current(1_100, Some((3.0, 2.0)), Some(0.9));
         assert_eq!(det.zc_count(), 0);
+        assert!(det.zc_armed());
 
-        // Freewheel current collapsed -> armed immediately, ZC accepted.
-        let _ = det.update_sample_with_current(1_000, Some((1.0, 2.0)), Some(0.05));
+        // Freewheel current collapsed -> blanking bypassed, ZC accepted.
+        let _ = det.update_sample_with_current(1_200, Some((1.0, 2.0)), Some(0.05));
         assert_eq!(det.zc_count(), 1);
     }
 
