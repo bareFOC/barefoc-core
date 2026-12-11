@@ -8,5 +8,6 @@
 pub mod adrc;
 pub mod defaults;
 pub mod filter;
+pub mod hot_state;
 pub mod pid;
 pub mod time;

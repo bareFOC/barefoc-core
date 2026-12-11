@@ -628,6 +628,44 @@ pub trait Sensor<C: Clock> {
 }
 
 // ---------------------------------------------------------------------------
+// Async sensor acquisition
+// ---------------------------------------------------------------------------
+
+/// Error returned by [`SensorAsync::update_async`].
+///
+/// This is a BareFOC extension (no upstream SimpleFOC equivalent): the
+/// blocking [`Sensor`] path reports errors through [`SensorStatus`], while an
+/// async read can also be aborted by a caller-imposed timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorError {
+    /// The read did not complete before the caller's timeout.
+    Timeout,
+    /// The bus transaction failed (NACK, arbitration loss, DMA error, ...).
+    Bus,
+    /// The transaction completed but returned an invalid payload.
+    Invalid,
+}
+
+/// Non-blocking sensor acquisition, awaited by runners that do not own the
+/// bus type.
+///
+/// BareFOC extension alongside the blocking [`Sensor`] trait. Implementors
+/// perform the actual bus transaction in [`SensorAsync::update_async`]; the
+/// blocking [`Sensor`] impl on the same type must only read the cached value,
+/// so synchronous users keep working without touching the bus.
+///
+/// `async fn` in traits is used (Rust >= 1.75); runners are generic over the
+/// sensor type, so object safety is not required.
+#[allow(async_fn_in_trait)]
+pub trait SensorAsync<C: Clock> {
+    /// Acquire one fresh sample and advance [`SensorBase`].
+    async fn update_async(&mut self, clock: &C) -> Result<(), SensorError>;
+
+    /// Last valid mechanical angle (cached; never performs bus I/O).
+    fn cached_angle(&self) -> f32;
+}
+
+// ---------------------------------------------------------------------------
 // Test-only mock
 // ---------------------------------------------------------------------------
 
@@ -1107,5 +1145,76 @@ mod tests {
         assert_eq!(s.state().vel_angle_prev, 0.42);
         assert!(s.state().angle_prev_ts > 0);
         assert!(s.state().vel_angle_prev_ts > 0);
+    }
+
+    // -----------------------------------------------------------------
+    // SensorAsync — cached angle and error propagation
+    // -----------------------------------------------------------------
+    struct AsyncMock {
+        base: SensorBase,
+        angle: f32,
+        fail: bool,
+    }
+
+    impl Sensor<MockClock> for AsyncMock {
+        fn base(&self) -> &SensorBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut SensorBase {
+            &mut self.base
+        }
+        fn get_sensor_angle(&self) -> f32 {
+            self.angle
+        }
+    }
+
+    impl super::SensorAsync<MockClock> for AsyncMock {
+        async fn update_async(
+            &mut self,
+            clock: &MockClock,
+        ) -> Result<(), super::SensorError> {
+            if self.fail {
+                return Err(super::SensorError::Bus);
+            }
+            <Self as Sensor<MockClock>>::update(self, clock);
+            Ok(())
+        }
+
+        fn cached_angle(&self) -> f32 {
+            self.angle
+        }
+    }
+
+    fn block_on<F: core::future::Future>(fut: F) -> F::Output {
+        let mut fut = core::pin::pin!(fut);
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+        loop {
+            if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn sensor_async_cached_angle_and_error_paths() {
+        let clock = MockClock::new();
+        clock.set_us(2_000);
+        let mut s = AsyncMock {
+            base: SensorBase::new(),
+            angle: 1.25,
+            fail: false,
+        };
+        // cached_angle never performs bus I/O and mirrors the last angle.
+        assert_eq!(super::SensorAsync::cached_angle(&s), 1.25);
+
+        assert_eq!(block_on(super::SensorAsync::update_async(&mut s, &clock)), Ok(()));
+        assert_eq!(s.base.angle_prev, 1.25);
+
+        s.fail = true;
+        assert_eq!(
+            block_on(super::SensorAsync::update_async(&mut s, &clock)),
+            Err(super::SensorError::Bus)
+        );
     }
 }
