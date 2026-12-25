@@ -307,6 +307,43 @@ pub fn fill_unvisited_conservative<const K: usize>(r_max: &mut [f32; K], visited
     }
 }
 
+/// Fill any unvisited sectors by linear circular interpolation between the
+/// nearest populated clockwise and counter-clockwise neighbors.
+#[inline(never)]
+pub fn fill_unvisited_linear<const K: usize>(r_max: &mut [f32; K], visited: &[bool; K]) {
+    if K == 0 {
+        return;
+    }
+    let orig = *r_max;
+    for k in 0..K {
+        if visited[k] {
+            continue;
+        }
+        let mut left: Option<(usize, f32)> = None;
+        let mut right: Option<(usize, f32)> = None;
+        for d in 1..K {
+            let li = (k + K - d) % K;
+            if left.is_none() && visited[li] {
+                left = Some((d, orig[li]));
+            }
+            let ri = (k + d) % K;
+            if right.is_none() && visited[ri] {
+                right = Some((d, orig[ri]));
+            }
+            if left.is_some() && right.is_some() {
+                break;
+            }
+        }
+        r_max[k] = match (left, right) {
+            (Some((ld, a)), Some((rd, b))) => {
+                (a * (rd as f32) + b * (ld as f32)) / ((ld + rd) as f32)
+            }
+            (Some((_, a)), None) | (None, Some((_, a))) => a,
+            (None, None) => 0.0,
+        };
+    }
+}
+
 #[inline(never)]
 fn invert_2x2(m: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
     let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
@@ -408,7 +445,7 @@ const TAP_WINDOW: usize = 32;
 const TAP_TAU_US: u32 = 32_000;
 /// Per-drive-step tap blanking window (us): ignores inrush/breakaway
 /// transients at each leg start (design report §5.2).
-const TAP_BLANK_US: u32 = 50_000;
+const TAP_BLANK_US: u32 = 150_000;
 /// Current-conjunct fraction of the active limit vector norm (§5.2).
 const TAP_FRAC: f32 = 0.75;
 /// Break-free excursion threshold squared (0.04 rad)^2: joint excursion
@@ -1301,15 +1338,21 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     /// within chord sagitta, at a fraction of the code size).
     #[inline(never)]
     fn tap_points_mean(&self) -> [f32; 2] {
-        let n = self.perim_pt_count.max(1) as f32;
-        let mut sx = 0.0f32;
-        let mut sy = 0.0f32;
-        for i in 0..self.perim_pt_count {
-            sx += self.perim_pts[i][0];
-            sy += self.perim_pts[i][1];
+        let n = self.perim_pt_count;
+        if n == 0 {
+            return self.star_center;
         }
-        let inv_n = 1.0 / n;
-        [sx * inv_n, sy * inv_n]
+        let mut x0 = self.perim_pts[0][0];
+        let mut x1 = x0;
+        let mut y0 = self.perim_pts[0][1];
+        let mut y1 = y0;
+        for pt in &self.perim_pts[1..n] {
+            x0 = x0.min(pt[0]);
+            x1 = x1.max(pt[0]);
+            y0 = y0.min(pt[1]);
+            y1 = y1.max(pt[1]);
+        }
+        [0.5 * (x0 + x1), 0.5 * (y0 + y1)]
     }
 
     /// Begin a star pass (pass 0 seed / pass 1 recentre-refine): clears the
@@ -1518,7 +1561,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         m1.loop_foc(clock);
         m2.loop_foc(clock);
 
-        fill_unvisited_conservative(&mut self.star_r_max, &self.perim_visited);
+        fill_unvisited_linear(&mut self.star_r_max, &self.perim_visited);
         let boundary = BoundaryLut2D::new(self.star_center, self.star_r_max, self.config.margin);
         let (corner_phi, corner_stop) = boundary.sharpest_corner();
         let travel = [
@@ -1729,8 +1772,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 let dur = if seg == 1 || seg == 2 { t } else { t / 2 };
                 let elapsed = now.wrapping_sub(self.nudge_seg_start_us);
                 let di = self.nudge_dir as usize;
-                let tapped = (seg == 1 || seg == 2)
-                    && self.tap_fired(cur_j, currents, drive, current_limits, now);
+                let tapped = false;
                 match seg {
                     0 => {
                         if elapsed >= dur {
@@ -1791,14 +1833,33 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             }
 
             PerimeterPhase::StarPullIn { sector, start_us } => {
-                let retreat = [-self.star_drive[0], -self.star_drive[1]];
-                Self::drive_pair(m1, m2, retreat, clock);
-                if now.wrapping_sub(start_us) >= 350_000 {
+                // Closed-loop pull-in toward `star_center` using `perim_inv`
+                // so every radial probe starts near the center instead of
+                // slamming into the previous sector's wall.
+                let ex = self.star_center[0] - cur_j[0];
+                let ey = self.star_center[1] - cur_j[1];
+                if ex * ex + ey * ey <= 0.0144 || now.wrapping_sub(start_us) >= 1_500_000 {
                     self.ray_start_us = now;
                     self.ray_last_us = now;
                     self.ray_prev_j = cur_j;
                     self.begin_drive_step(now);
                     self.perim_phase = PerimeterPhase::StarProbe { sector };
+                } else {
+                    let pull = match self.perim_inv {
+                        Some(inv) => {
+                            let ux = inv[0][0] * ex + inv[0][1] * ey;
+                            let uy = inv[1][0] * ex + inv[1][1] * ey;
+                            let n = libm::sqrtf(ux * ux + uy * uy);
+                            if n > 1e-6 {
+                                let s = lim / n;
+                                [ux * s, uy * s]
+                            } else {
+                                [-self.star_drive[0], -self.star_drive[1]]
+                            }
+                        }
+                        None => [-self.star_drive[0], -self.star_drive[1]],
+                    };
+                    Self::drive_pair(m1, m2, pull, clock);
                 }
                 Ok(None)
             }
@@ -1811,22 +1872,23 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                 let r_dx = cur_j[0] - self.star_center[0];
                 let r_dy = cur_j[1] - self.star_center[1];
                 let r_cur = libm::sqrtf(r_dx * r_dx + r_dy * r_dy);
-                let timed_out = now.wrapping_sub(self.ray_start_us) >= 1_000_000;
+                let timed_out = now.wrapping_sub(self.ray_start_us) >= 2_500_000;
 
                 if tapped || timed_out {
                     self.progress = 45
                         + (((self.star_pass as u16) * (K as u16) + (sector as u16)) * 40
                             / (2 * (K as u16))) as u8;
-                    if r_cur > 1e-4 {
+                    if r_cur > self.config.margin.max(0.10) {
                         if self.perim_pt_count < PERIM_SAMPLES {
                             self.perim_pts[self.perim_pt_count] = cur_j;
                             self.perim_pt_count += 1;
                         }
-                        // Bin by measured azimuth; min within a pass,
-                        // overwrite across passes (margin at finalize).
+                        // Bin by measured azimuth; keep the furthest verified
+                        // stall radius in each sector so a premature stiction
+                        // tap never overwrites a real wall hit.
                         let bin = azimuth_sector::<K>(self.star_center, cur_j);
                         self.star_r_max[bin] = if self.star_pass_visited[bin] {
-                            self.star_r_max[bin].min(r_cur)
+                            self.star_r_max[bin].max(r_cur)
                         } else {
                             r_cur
                         };
@@ -1836,8 +1898,9 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
                     if let Some(next_k) = self.next_star_target(Some(k)) {
                         self.enter_star_pullin(next_k as u8, now);
                     } else if self.star_pass == 0 {
-                        // Recentre: polygon centroid of this pass's taps,
-                        // interior-checked; fallback keeps the chord seed.
+                        // Recentre using the geometric bounding-box midpoint
+                        // of this pass's taps (immune to uneven tap density
+                        // around corners/stiction clusters).
                         let npts = self.perim_pt_count;
                         let centroid = self.tap_points_mean();
                         let valid = npts >= 3
@@ -2318,6 +2381,25 @@ mod tests {
         for &r in &r_max {
             assert!(r > 0.0);
         }
+    }
+
+    #[test]
+    fn fill_unvisited_linear_interpolates_between_neighbors() {
+        let mut r = [0.0f32; 8];
+        let mut v = [false; 8];
+        r[0] = 0.4;
+        v[0] = true;
+        r[4] = 0.8;
+        v[4] = true;
+        fill_unvisited_linear(&mut r, &v);
+        assert!((r[0] - 0.4).abs() < 1e-6);
+        assert!((r[1] - 0.5).abs() < 1e-6);
+        assert!((r[2] - 0.6).abs() < 1e-6);
+        assert!((r[3] - 0.7).abs() < 1e-6);
+        assert!((r[4] - 0.8).abs() < 1e-6);
+        assert!((r[5] - 0.7).abs() < 1e-6);
+        assert!((r[6] - 0.6).abs() < 1e-6);
+        assert!((r[7] - 0.5).abs() < 1e-6);
     }
 
     #[test]

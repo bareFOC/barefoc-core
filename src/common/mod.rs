@@ -7,7 +7,10 @@
 
 pub mod adrc;
 pub mod defaults;
+pub mod diagnostics;
 pub mod filter;
 pub mod hot_state;
+pub mod line_buffer;
 pub mod pid;
+pub mod sensor_recovery;
 pub mod time;

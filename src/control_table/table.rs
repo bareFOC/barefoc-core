@@ -18,6 +18,51 @@ pub const COUPLING_PAIRS: [(u8, u8, u8); 6] = [
     (0x20, 1, 3),
 ];
 
+/// Resolve an active 2-DOF coupled motor pair `(ia, ib)` from `coupling_mask`,
+/// preferring a pair that contains `preferred_motor` when specified.
+pub const fn resolve_2dof_pair(
+    coupling_mask: u8,
+    n_motors: usize,
+    preferred_motor: Option<usize>,
+) -> Option<(usize, usize)> {
+    if let Some(m) = preferred_motor {
+        let mut i = 0;
+        while i < COUPLING_PAIRS.len() {
+            let (bit, a, b) = COUPLING_PAIRS[i];
+            let ia = a as usize;
+            let ib = b as usize;
+            if (coupling_mask & bit) != 0 && ia < n_motors && ib < n_motors && (ia == m || ib == m)
+            {
+                return Some((ia, ib));
+            }
+            i += 1;
+        }
+    }
+    let mut i = 0;
+    while i < COUPLING_PAIRS.len() {
+        let (bit, a, b) = COUPLING_PAIRS[i];
+        let ia = a as usize;
+        let ib = b as usize;
+        if (coupling_mask & bit) != 0 && ia < n_motors && ib < n_motors {
+            return Some((ia, ib));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Borrow two distinct elements `ia != ib` mutably from `slice` without `unsafe`.
+#[inline]
+pub fn split_pair_mut<T>(slice: &mut [T], ia: usize, ib: usize) -> (&mut T, &mut T) {
+    if ia < ib {
+        let (left, right) = slice.split_at_mut(ib);
+        (&mut left[ia], &mut right[0])
+    } else {
+        let (left, right) = slice.split_at_mut(ia);
+        (&mut right[0], &mut left[ib])
+    }
+}
+
 /// Clamp a raw coupling mask for `n_motors` channels, enforcing non-overlapping 2-DOF pairs.
 ///
 /// Bits outside `0x3F` (`COUPLING_PAIRS`) and pairs referencing motors `>= n_motors`
@@ -762,11 +807,11 @@ impl ControlTable {
 
     pub fn node_id(&self) -> u8 {
         let n = self.read_u8(REG_NODE_ID);
-        if (0x08..=0x77).contains(&n) {
+        if crate::is_valid_node_id(n) {
             n
         } else {
             let b = self.read_u8(REG_BOARD_NODE_ID);
-            if (0x08..=0x77).contains(&b) {
+            if crate::is_valid_node_id(b) {
                 b
             } else {
                 0x40

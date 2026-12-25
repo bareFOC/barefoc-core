@@ -37,7 +37,21 @@ pub mod common;
 pub mod traits;
 
 pub mod control_table;
+pub use control_table::table::{resolve_2dof_pair, split_pair_mut};
 pub use control_table::ControlTable;
+
+/// Minimum valid 7-bit MultiBus/I2C target node address (`0x08`).
+pub const MIN_NODE_ID: u8 = 0x08;
+/// Maximum valid 7-bit MultiBus/I2C target node address (`0x77`).
+pub const MAX_NODE_ID: u8 = 0x77;
+
+/// Returns `true` if `id` is within the valid 7-bit bus node address range (`0x08..=0x77`).
+#[inline]
+pub const fn is_valid_node_id(id: u8) -> bool {
+    id >= MIN_NODE_ID && id <= MAX_NODE_ID
+}
+
+pub use common::line_buffer::LineBuffer;
 
 pub mod safety;
 pub use safety::{SafetyConfig, SafetyInput, SafetyOutput, SafetySupervisor};
@@ -51,8 +65,8 @@ pub use traits::{CsaGainControl, CsaGainError, FocPlatform, NoopWatchdog, Watchd
 
 pub mod sensors;
 pub use sensors::discovery::{
-    scan_i2c_bus, scan_i2c_standard, DiscoveredSensor, MAX_DISCOVERED_SENSORS,
-    STANDARD_I2C_FREQUENCIES_HZ,
+    scan_i2c_all, scan_i2c_bus, scan_i2c_range, scan_i2c_standard, DiscoveredSensor,
+    MAX_DISCOVERED_SENSORS, STANDARD_I2C_FREQUENCIES_HZ, STANDARD_SENSOR_SCAN_ADDRS,
 };
 pub use sensors::proxy::{
     execute_sensor_proxy, SensorProxyBackend, SensorProxyBus, SensorProxyCmd, SensorProxyRequest,

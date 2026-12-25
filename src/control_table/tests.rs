@@ -1568,3 +1568,29 @@ use super::*;
         assert_eq!(table.raw_sensor_angle(), 0.0);
         assert_eq!(table.sample_timestamp_us(), 0);
     }
+
+    #[test]
+    fn test_is_valid_node_id_bounds() {
+        assert!(!crate::is_valid_node_id(0x00));
+        assert!(!crate::is_valid_node_id(0x07));
+        assert!(crate::is_valid_node_id(0x08));
+        assert!(crate::is_valid_node_id(0x23));
+        assert!(crate::is_valid_node_id(0x77));
+        assert!(!crate::is_valid_node_id(0x78));
+        assert!(!crate::is_valid_node_id(0xFF));
+    }
+
+    #[test]
+    fn test_resolve_2dof_pair_and_split_pair_mut() {
+        assert_eq!(resolve_2dof_pair(0x01, 2, None), Some((0, 1)));
+        assert_eq!(resolve_2dof_pair(0x01, 2, Some(1)), Some((0, 1)));
+        assert_eq!(resolve_2dof_pair(0x03, 4, Some(2)), Some((2, 3)));
+        assert_eq!(resolve_2dof_pair(0x02, 2, None), None);
+        assert_eq!(resolve_2dof_pair(0x00, 4, None), None);
+
+        let mut arr = [10, 20, 30, 40];
+        let (a, b) = split_pair_mut(&mut arr, 2, 0);
+        *a += 1;
+        *b += 2;
+        assert_eq!(arr, [12, 20, 31, 40]);
+    }
