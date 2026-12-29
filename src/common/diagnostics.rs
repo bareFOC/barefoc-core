@@ -148,6 +148,49 @@ impl TraceRec {
     }
 }
 
+/// Raw HIL telemetry snapshot published once per control tick into the control table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawHilTelemetry {
+    /// Microsecond timestamp at publish time.
+    pub sample_ts_us: u32,
+    /// Control-loop duration in microseconds, saturated to `u16::MAX`.
+    pub sample_loop_us: u16,
+    /// Unfiltered raw sensor angle (rad), or `0.0` when no sensor is bound.
+    pub raw_sensor_angle: f32,
+    /// Phase A current (A), or `NaN` when no current-sense backend is active.
+    pub phase_current_a: f32,
+    /// Phase B current (A), or `NaN` when unavailable.
+    pub phase_current_b: f32,
+    /// Phase C current (A), or `NaN` when unavailable.
+    pub phase_current_c: f32,
+}
+
+impl RawHilTelemetry {
+    /// Pack a tick's raw HIL telemetry snapshot with wrap-safe loop timing and
+    /// `NaN` phase-current fallback when no current sense is available.
+    #[inline]
+    pub fn pack(
+        loop_start_us: u32,
+        sample_ts_us: u32,
+        raw_sensor_angle: f32,
+        phase_currents: Option<(f32, f32, f32)>,
+    ) -> Self {
+        let sample_loop_us = sample_ts_us
+            .wrapping_sub(loop_start_us)
+            .min(u16::MAX as u32) as u16;
+        let (phase_current_a, phase_current_b, phase_current_c) =
+            phase_currents.unwrap_or((f32::NAN, f32::NAN, f32::NAN));
+        Self {
+            sample_ts_us,
+            sample_loop_us,
+            raw_sensor_angle,
+            phase_current_a,
+            phase_current_b,
+            phase_current_c,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +251,23 @@ mod tests {
             ..TraceSnap::default()
         }));
         assert_eq!(trace.valid_entries().unwrap()[0].fsec, 7);
+    }
+
+    #[test]
+    fn test_raw_hil_telemetry_pack_wrap_and_nan() {
+        let snap = RawHilTelemetry::pack(u32::MAX - 99, 100, 1.25, Some((0.1, -0.2, 0.3)));
+        assert_eq!(snap.sample_ts_us, 100);
+        assert_eq!(snap.sample_loop_us, 200);
+        assert_eq!(snap.raw_sensor_angle, 1.25);
+        assert_eq!(
+            (snap.phase_current_a, snap.phase_current_b, snap.phase_current_c),
+            (0.1, -0.2, 0.3)
+        );
+
+        let sat = RawHilTelemetry::pack(0, 100_000, 0.0, None);
+        assert_eq!(sat.sample_loop_us, u16::MAX);
+        assert!(sat.phase_current_a.is_nan());
+        assert!(sat.phase_current_b.is_nan());
+        assert!(sat.phase_current_c.is_nan());
     }
 }

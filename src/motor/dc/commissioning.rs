@@ -424,6 +424,85 @@ pub fn resolve_boot_node_id(
     }
 }
 
+/// Board-level kinematics defaults applied when NVM sector 15 is blank (`0xFFFF_FFFF`).
+#[derive(Clone, Copy, Debug)]
+pub struct BootSeedDefaults<'a> {
+    /// Raw coupling mask from the board `.cfg` (clamped before applying).
+    pub raw_coupling_mask: u8,
+    /// Per-motor sensor slot mapping from the board `.cfg`.
+    pub sensor_map: [u8; 4],
+    /// Joint display names (up to 4 entries seeded into the control table).
+    pub joint_names: &'a [&'a str],
+}
+
+/// Pure decision record for cold-boot NVM validation and persistence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootConfigDecision {
+    /// Active node ID selected across the 3-tier boot hierarchy.
+    pub active_node_id: u8,
+    /// `true` when NVM sector 15 reads erased (`0xFFFF_FFFF`).
+    pub blank_nvm: bool,
+    /// `true` when `FLASH_CORRUPT` was raised solely because NVM was erased.
+    pub blank_corrupt_nvm: bool,
+    /// `true` when the bootloader mailbox node ID differed from NVM and should be saved.
+    pub persist_node_id: bool,
+    /// `true` when `save_config_v2` should run during boot.
+    pub should_persist: bool,
+    /// Final clamped coupling mask to store into runtime state.
+    pub effective_coupling_mask: u8,
+}
+
+/// Evaluate cold-boot NVM state, node-ID hierarchy, and whether to persist back
+/// to flash without touching hardware or static globals.
+pub fn evaluate_boot_config(
+    sector_first_word: u32,
+    flash_corrupt: bool,
+    mailbox_valid: bool,
+    dynamic_node_id: u8,
+    nvm_node_id: u8,
+    uid_node_id: u8,
+    raw_kin_coupling_mask: u8,
+    clamp_mask: impl FnOnce(u8) -> u8,
+) -> BootConfigDecision {
+    let blank_nvm = sector_first_word == 0xFFFF_FFFF;
+    let (active_node_id, persist_node_id) =
+        resolve_boot_node_id(mailbox_valid, dynamic_node_id, nvm_node_id, uid_node_id);
+    let blank_corrupt_nvm = flash_corrupt && blank_nvm;
+    let should_persist = blank_corrupt_nvm || persist_node_id;
+    let effective_coupling_mask = if raw_kin_coupling_mask & !0x3F != 0 {
+        0
+    } else {
+        clamp_mask(raw_kin_coupling_mask)
+    };
+    BootConfigDecision {
+        active_node_id,
+        blank_nvm,
+        blank_corrupt_nvm,
+        persist_node_id,
+        should_persist,
+        effective_coupling_mask,
+    }
+}
+
+/// Seed blank-NVM kinematics defaults into a [`ControlTable`](crate::control_table::ControlTable)
+/// and kinematics flash config. Returns the clamped coupling mask applied.
+pub fn apply_blank_nvm_defaults(
+    boot_table: &mut crate::control_table::ControlTable,
+    kin_coupling_mask: &mut u8,
+    kin_sensor_map: &mut [u8; 4],
+    defaults: BootSeedDefaults<'_>,
+    clamp_mask: impl FnOnce(u8) -> u8,
+) -> u8 {
+    let mask = clamp_mask(defaults.raw_coupling_mask);
+    *kin_coupling_mask = mask;
+    *kin_sensor_map = defaults.sensor_map;
+    boot_table.set_coupling_mask(mask);
+    for (idx, name) in defaults.joint_names.iter().take(4).enumerate() {
+        boot_table.set_joint_name(idx, name);
+    }
+    mask
+}
+
 /// Populate per-axis [`SafetyConfig`](crate::safety::SafetyConfig) limits from
 /// the axis's [`SharedServoState`](crate::kinematics::SharedServoState) and
 /// disable guards that would false-trip during 1-DOF calibration, 2-DOF sweeps,
@@ -1880,5 +1959,83 @@ mod tests {
         rt.abort_on_disable_if_needed(&mut calib2d, &mut motors, &mut states, 1, false, &mut host);
         assert_eq!(rt.pair, None);
         assert_eq!(host.aborted_pair, Some((0, 1)));
+    }
+
+    #[test]
+    fn evaluate_boot_config_handles_blank_corrupt_and_mailbox() {
+        // Erased sector + load failure => blank_corrupt_nvm + should_persist.
+        let d = evaluate_boot_config(
+            0xFFFF_FFFF,
+            true,
+            false,
+            0,
+            0x00,
+            0x42,
+            0xFF, // out of 0x3F range => 0
+            |m| m & 0x01,
+        );
+        assert!(d.blank_nvm);
+        assert!(d.blank_corrupt_nvm);
+        assert!(!d.persist_node_id);
+        assert!(d.should_persist);
+        assert_eq!(d.active_node_id, 0x42);
+        assert_eq!(d.effective_coupling_mask, 0);
+
+        // Programmed sector + valid mailbox override => persist_node_id.
+        let d2 = evaluate_boot_config(
+            0xCAFE_BABE,
+            false,
+            true,
+            0x15,
+            0x10,
+            0x42,
+            0x03,
+            |m| m & 0x01,
+        );
+        assert!(!d2.blank_nvm);
+        assert!(!d2.blank_corrupt_nvm);
+        assert!(d2.persist_node_id);
+        assert!(d2.should_persist);
+        assert_eq!(d2.active_node_id, 0x15);
+        assert_eq!(d2.effective_coupling_mask, 0x01);
+
+        // Programmed sector + corrupt flag => do NOT overwrite user NVM.
+        let d3 = evaluate_boot_config(
+            0xCAFE_BABE,
+            true,
+            false,
+            0,
+            0x10,
+            0x42,
+            0x01,
+            |m| m,
+        );
+        assert!(!d3.blank_corrupt_nvm);
+        assert!(!d3.should_persist);
+        assert_eq!(d3.active_node_id, 0x10);
+    }
+
+    #[test]
+    fn apply_blank_nvm_defaults_seeds_table_and_kinematics() {
+        let mut table = crate::control_table::ControlTable::new();
+        let mut mask = 0u8;
+        let mut smap = [0u8; 4];
+        let applied = apply_blank_nvm_defaults(
+            &mut table,
+            &mut mask,
+            &mut smap,
+            BootSeedDefaults {
+                raw_coupling_mask: 0x03,
+                sensor_map: [2, 1, 0, 3],
+                joint_names: &["pan", "tilt"],
+            },
+            |m| m & 0x01,
+        );
+        assert_eq!(applied, 0x01);
+        assert_eq!(mask, 0x01);
+        assert_eq!(smap, [2, 1, 0, 3]);
+        assert_eq!(table.coupling_mask(), 0x01);
+        let _ = applied;
+        assert_eq!(table.joint_name(0), "pan");
     }
 }

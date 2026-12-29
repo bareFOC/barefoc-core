@@ -341,6 +341,48 @@ where
     )
 }
 
+/// Dispatch an on-demand I²C bus scan when motors are disarmed and a scan was requested.
+///
+/// Runs [`scan_i2c_all_with_health`], restores the bus frequency to `restore_freq_hz`
+/// (defaulting to `400_000` Hz if `0`), and returns `Some((found, count))`.
+/// Returns `None` if motors are armed or no scan was requested.
+pub fn dispatch_on_demand_scan<I2C, FSetFreq, FProbe>(
+    i2c: &mut I2C,
+    any_armed: bool,
+    scan_requested: bool,
+    restore_freq_hz: u32,
+    mut set_frequency: FSetFreq,
+    probe: FProbe,
+) -> Option<([DiscoveredSensor; MAX_DISCOVERED_SENSORS], usize)>
+where
+    FSetFreq: FnMut(u32),
+    FProbe: FnMut(&mut I2C, u8) -> Option<(u8, u8)>,
+{
+    if any_armed || !scan_requested {
+        return None;
+    }
+    let mut found = [DiscoveredSensor::empty(); MAX_DISCOVERED_SENSORS];
+    let count = scan_i2c_all_with_health(i2c, &mut set_frequency, probe, &mut found);
+    let restore = if restore_freq_hz > 0 {
+        restore_freq_hz
+    } else {
+        400_000
+    };
+    set_frequency(restore);
+    Some((found, count))
+}
+
+/// Resolve the sensor-proxy status code for DMA-mode buses where blocking
+/// passthrough transactions are unsupported.
+#[inline]
+pub const fn resolve_sensor_proxy_dma_status(any_armed: bool) -> u8 {
+    if any_armed {
+        crate::sensors::proxy::SENSOR_PROXY_STATUS_MOTORS_ARMED
+    } else {
+        crate::sensors::proxy::SENSOR_PROXY_STATUS_UNSUPPORTED_BUS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +557,53 @@ mod tests {
         assert!(b.motor_needs_rebind(&a, 1));
         assert_eq!(b.valid_slot(1, 2), Some(1));
         assert_eq!(b.valid_slot(2, 2), None);
+    }
+
+    #[test]
+    fn dispatch_on_demand_scan_gates_and_restores_freq() {
+        let freq = core::cell::Cell::new(0u32);
+        let mut bus = MockBus {
+            current_freq: &freq,
+        };
+        assert!(dispatch_on_demand_scan(
+            &mut bus,
+            true,
+            true,
+            250_000,
+            |f| freq.set(f),
+            |_b, _a| Some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_LIVE)),
+        )
+        .is_none());
+        assert!(dispatch_on_demand_scan(
+            &mut bus,
+            false,
+            false,
+            250_000,
+            |f| freq.set(f),
+            |_b, _a| Some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_LIVE)),
+        )
+        .is_none());
+
+        let (found, count) = dispatch_on_demand_scan(
+            &mut bus,
+            false,
+            true,
+            0, // defaults to 400 kHz restore
+            |f| freq.set(f),
+            |_b, addr| (addr == 0x35).then_some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_LIVE)),
+        )
+        .expect("scan should run when disarmed and requested");
+        assert_eq!(count, 1);
+        assert_eq!(found[0].bus_addr_or_cs, 0x35);
+        assert_eq!(freq.get(), 400_000);
+
+        assert_eq!(
+            resolve_sensor_proxy_dma_status(true),
+            crate::sensors::proxy::SENSOR_PROXY_STATUS_MOTORS_ARMED
+        );
+        assert_eq!(
+            resolve_sensor_proxy_dma_status(false),
+            crate::sensors::proxy::SENSOR_PROXY_STATUS_UNSUPPORTED_BUS
+        );
     }
 }
