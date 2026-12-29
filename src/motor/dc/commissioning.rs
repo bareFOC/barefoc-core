@@ -447,6 +447,177 @@ pub fn apply_dc_safety_overrides(
     }
 }
 
+/// Portable sweep/stall parameters for 2-DOF perimeter calibration.
+///
+/// Centralizes the DC (TMAG5273 under PWM EMI) vs FOC presets previously
+/// hardcoded inside the firmware runner loop.
+#[cfg(feature = "kinematics-2dof")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DcCalib2DConfig {
+    /// Target sweep angular velocity in rad/s.
+    pub sweep_velocity: f32,
+    /// Consecutive stall samples required to confirm a mechanical wall hit.
+    pub stall_confirm_samples: usize,
+    /// Optional stall velocity threshold override in rad/s (`None` keeps calibrator default).
+    pub stall_vel_threshold: Option<f32>,
+    /// Maximum workspace radius searched during the sweep (rad).
+    pub max_radius: f32,
+}
+
+#[cfg(feature = "kinematics-2dof")]
+impl DcCalib2DConfig {
+    /// Preset tuned for brushed DC joints with TMAG5273 sensors under PWM EMI.
+    ///
+    /// Noise/EMI under PWM (~0.3–0.5 deg over 32 ms ≈ 0.16–0.27 rad/s), so a
+    /// `0.35 rad/s` threshold and `120` sample confirm window avoid false stalls.
+    pub const fn for_dc() -> Self {
+        Self {
+            sweep_velocity: 0.8,
+            stall_confirm_samples: 120,
+            stall_vel_threshold: Some(0.35),
+            max_radius: 2.0,
+        }
+    }
+
+    /// Preset for brushless FOC joints (keeps the calibrator's default stall threshold).
+    pub const fn for_foc() -> Self {
+        Self {
+            sweep_velocity: 0.8,
+            stall_confirm_samples: 150,
+            stall_vel_threshold: None,
+            max_radius: 2.0,
+        }
+    }
+
+    /// Select the preset matching `is_dc`.
+    pub const fn for_motor_kind(is_dc: bool) -> Self {
+        if is_dc {
+            Self::for_dc()
+        } else {
+            Self::for_foc()
+        }
+    }
+}
+
+/// Host-testable runtime bookkeeping for an active 2-DOF calibration session.
+///
+/// Tracks the active motor pair, sensor mode, saved controller modes, freedrive
+/// travel envelope, and ray-count change detection without touching HAL locks.
+#[cfg(feature = "kinematics-2dof")]
+#[derive(Debug, Clone, Copy)]
+pub struct DcCalib2DRuntime {
+    /// Currently active coupled motor index pair, if any.
+    pub pair: Option<(usize, usize)>,
+    /// Whether the active sweep uses a shared joint-space sensor.
+    pub use_joint_sensor: bool,
+    /// Saved pre-calibration controller modes for `(ia, ib)`.
+    pub saved_mode: [DcCalibSavedMode; 2],
+    /// Last published populated ray count for dirty-flag gating.
+    pub last_pop: usize,
+    /// Per-axis motor travel envelope tracked during freedrive.
+    pub travel: DcFreedriveTravel,
+}
+
+#[cfg(feature = "kinematics-2dof")]
+impl Default for DcCalib2DRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "kinematics-2dof")]
+impl DcCalib2DRuntime {
+    /// Create an idle 2-DOF calibration runtime state.
+    pub const fn new() -> Self {
+        Self {
+            pair: None,
+            use_joint_sensor: false,
+            saved_mode: [
+                DcCalibSavedMode {
+                    torque_controller: TorqueControlType::voltage,
+                    controller_mode: 0,
+                },
+                DcCalibSavedMode {
+                    torque_controller: TorqueControlType::voltage,
+                    controller_mode: 0,
+                },
+            ],
+            last_pop: 0,
+            travel: DcFreedriveTravel::new([0.0, 0.0]),
+        }
+    }
+
+    /// Record the start of a perimeter sweep.
+    pub fn start_sweep(
+        &mut self,
+        ia: usize,
+        ib: usize,
+        use_joint_sensor: bool,
+        saved_mode: [DcCalibSavedMode; 2],
+    ) {
+        self.pair = Some((ia, ib));
+        self.use_joint_sensor = use_joint_sensor;
+        self.saved_mode = saved_mode;
+        self.last_pop = 0;
+    }
+
+    /// Record the start of freedrive teach-and-trace recording.
+    pub fn start_freedrive(&mut self, ia: usize, ib: usize, init_m: [f32; 2]) {
+        self.pair = Some((ia, ib));
+        self.travel = DcFreedriveTravel::new(init_m);
+        self.last_pop = 0;
+    }
+
+    /// Clear active session state and return the pair if one was active.
+    pub fn finish(&mut self) -> Option<(usize, usize)> {
+        self.use_joint_sensor = false;
+        self.pair.take()
+    }
+
+    /// Returns `true` when disabling `motor_idx` must abort an active scan/sweep.
+    #[inline]
+    pub fn should_abort_on_disable(
+        &self,
+        motor_idx: usize,
+        enabled: bool,
+        scan_or_sweep_active: bool,
+    ) -> bool {
+        !enabled
+            && scan_or_sweep_active
+            && self
+                .pair
+                .map(|(ia, ib)| motor_idx == ia || motor_idx == ib)
+                .unwrap_or(false)
+    }
+
+    /// Record the latest populated ray count; returns `true` when the ray map changed.
+    #[inline]
+    pub fn mark_rays_updated(&mut self, populated: usize) -> bool {
+        if populated != self.last_pop {
+            self.last_pop = populated;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Compute the shaft-space target for a motor not participating in the active
+/// 2-DOF calibration pair (applying inverse sensor LUT only in angle mode).
+#[inline]
+pub fn non_pair_motor_target<const N: usize>(
+    controller: crate::motor::enums::MotionControlType,
+    lut: &crate::sensors::lut::SensorLut1D<N>,
+    clamped_target: f32,
+    zero_offset: f32,
+) -> f32 {
+    if controller == crate::motor::enums::MotionControlType::angle {
+        lut.inverse(clamped_target + zero_offset)
+    } else {
+        clamped_target
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +995,59 @@ mod tests {
         assert_eq!(state.kin.diff_matrix, [0.25, 0.5, -0.25, 1.5]);
         assert_eq!(state.kin.homing_mode, 0);
         assert_eq!(state.kin.boundary_r_max, [0.5; 4]);
+    }
+
+    #[cfg(feature = "kinematics-2dof")]
+    #[test]
+    fn calib2d_config_and_runtime_lifecycle() {
+        let dc = DcCalib2DConfig::for_motor_kind(true);
+        assert_eq!(dc.stall_confirm_samples, 120);
+        assert_eq!(dc.stall_vel_threshold, Some(0.35));
+        let foc = DcCalib2DConfig::for_motor_kind(false);
+        assert_eq!(foc.stall_confirm_samples, 150);
+        assert_eq!(foc.stall_vel_threshold, None);
+
+        let mut rt = DcCalib2DRuntime::new();
+        assert_eq!(rt.pair, None);
+        assert!(!rt.should_abort_on_disable(0, false, true));
+
+        let saved = [
+            DcCalibSavedMode {
+                torque_controller: TorqueControlType::voltage,
+                controller_mode: 2,
+            },
+            DcCalibSavedMode {
+                torque_controller: TorqueControlType::foc_current,
+                controller_mode: 1,
+            },
+        ];
+        rt.start_sweep(0, 1, true, saved);
+        assert!(rt.should_abort_on_disable(1, false, true));
+        assert!(!rt.should_abort_on_disable(2, false, true));
+        assert!(!rt.should_abort_on_disable(0, true, true));
+        assert!(rt.mark_rays_updated(3));
+        assert!(!rt.mark_rays_updated(3));
+        assert_eq!(rt.finish(), Some((0, 1)));
+        assert!(!rt.use_joint_sensor);
+
+        rt.start_freedrive(1, 2, [0.5, -0.5]);
+        rt.travel.observe([1.5, 0.25]);
+        assert_eq!(rt.travel.travel(), [1.0, 0.75]);
+        assert_eq!(rt.finish(), Some((1, 2)));
+    }
+
+    #[test]
+    fn non_pair_motor_target_applies_inverse_lut_only_in_angle_mode() {
+        use crate::motor::enums::MotionControlType;
+        use crate::sensors::lut::SensorLut1D;
+        let mut lut = SensorLut1D::<4>::disabled();
+        assert!(lut.set_knot(0, 0.0, 0.0));
+        assert!(lut.set_knot(1, 1.0, 2.0));
+        lut.set_enabled(true);
+
+        let ang_t = non_pair_motor_target(MotionControlType::angle, &lut, 0.8, 0.2);
+        assert!((ang_t - 0.5).abs() < 1e-4, "expected 0.5, got {ang_t}");
+        let vel_t = non_pair_motor_target(MotionControlType::velocity, &lut, 0.8, 0.2);
+        assert_eq!(vel_t, 0.8);
     }
 }

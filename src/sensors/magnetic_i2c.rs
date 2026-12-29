@@ -297,6 +297,19 @@ impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice
     }
 }
 
+#[cfg(feature = "async")]
+impl<'a, BUS: embedded_hal_async::i2c::I2c> embedded_hal_async::i2c::I2c
+    for SharedI2cDevice<'a, BUS>
+{
+    async fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [embedded_hal::i2c::Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        self.bus.borrow_mut().transaction(address, operations).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

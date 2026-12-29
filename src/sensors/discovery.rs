@@ -29,6 +29,51 @@ pub fn motor_needs_sensor_rebind(
     slot_changed || slot_cfg_changed
 }
 
+/// Snapshot of runtime sensor slot bindings for hot-rebind change detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SensorBindingSnapshot {
+    /// Per-slot `SensorType` discriminant (`u8`).
+    pub types: [u8; 4],
+    /// Per-slot 7-bit I²C address or SPI chip-select index.
+    pub addrs: [u8; 4],
+    /// Per-motor assigned sensor slot index.
+    pub map: [u8; 4],
+}
+
+impl SensorBindingSnapshot {
+    /// Returns `true` when any slot type, address, or motor→sensor mapping differs.
+    #[inline]
+    pub fn changed(&self, other: &Self) -> bool {
+        self != other
+    }
+
+    /// Returns `true` when motor `motor_idx` needs its sensor instance rebuilt
+    /// relative to `prev`.
+    #[inline]
+    pub fn motor_needs_rebind(&self, prev: &Self, motor_idx: usize) -> bool {
+        motor_needs_sensor_rebind(
+            motor_idx,
+            &prev.map,
+            &self.map,
+            &prev.types,
+            &self.types,
+            &prev.addrs,
+            &self.addrs,
+        )
+    }
+
+    /// Return the assigned sensor slot if it is within `0..n_sensors`.
+    #[inline]
+    pub fn valid_slot(&self, motor_idx: usize, n_sensors: usize) -> Option<usize> {
+        let slot = self.map[motor_idx.min(3)] as usize;
+        if slot < n_sensors {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+}
+
 /// Standard probing I²C bus frequencies in Hz (50 kHz, 100 kHz, 400 kHz, 1 MHz).
 pub const STANDARD_I2C_FREQUENCIES_HZ: [u32; 4] = [50_000, 100_000, 400_000, 1_000_000];
 
@@ -452,5 +497,23 @@ mod tests {
         assert_eq!(out[2].bus_addr_or_cs, 0x78);
         assert_eq!(out[2].max_freq_hz, 400_000);
         assert_eq!(out[2].health_flags, SCAN_FLAG_UNRESPONSIVE);
+    }
+
+    #[test]
+    fn sensor_binding_snapshot_detects_changes_and_rebind() {
+        let a = SensorBindingSnapshot {
+            types: [1, 2, 0, 0],
+            addrs: [0x22, 0x35, 0, 0],
+            map: [0, 1, 2, 3],
+        };
+        assert!(!a.changed(&a));
+        assert!(!a.motor_needs_rebind(&a, 0));
+        let mut b = a;
+        b.addrs[1] = 0x78;
+        assert!(b.changed(&a));
+        assert!(!b.motor_needs_rebind(&a, 0));
+        assert!(b.motor_needs_rebind(&a, 1));
+        assert_eq!(b.valid_slot(1, 2), Some(1));
+        assert_eq!(b.valid_slot(2, 2), None);
     }
 }

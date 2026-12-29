@@ -12,6 +12,7 @@ bare-commons = { path = "../bare-commons" }
 barefoc-registers = { path = "../barefoc-registers" }
 libm = "0.2"
 embedded-hal = "1.0"
+embedded-hal-async = { version = "1.0", optional = true }
 embedded-io = "0.6"
 nb = "1.0"
 defmt = { version = "0.3", optional = true }
@@ -29,6 +30,7 @@ default = ["std", "kinematics", "kinematics-2dof"]
 defmt = ["dep:defmt"]
 rtic = ["dep:rtic"]
 std = []
+async = ["dep:embedded-hal-async"]
 kinematics = []
 kinematics-2dof = ["kinematics"]
 stm32f4 = []
