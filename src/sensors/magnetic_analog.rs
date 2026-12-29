@@ -218,8 +218,12 @@ mod tests {
     // -----------------------------------------------------------------
     // get_sensor_angle — scales raw to 2π
     // -----------------------------------------------------------------
+    extern crate std;
+    static NEXT_RAW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn get_sensor_angle_scales_raw_to_2pi() {
+        let _guard = NEXT_RAW_LOCK.lock().unwrap();
         let s = MagneticSensorAnalog::<MockClock>::new(0, 0, 1023, Some(fake_analog_read));
         NEXT_RAW.store(0, Ordering::SeqCst);
         assert_eq!(s.get_sensor_angle(), 0.0);
@@ -235,6 +239,7 @@ mod tests {
 
     #[test]
     fn get_sensor_angle_updates_raw_count() {
+        let _guard = NEXT_RAW_LOCK.lock().unwrap();
         let s = MagneticSensorAnalog::<MockClock>::new(0, 0, 1023, Some(fake_analog_read));
         NEXT_RAW.store(123, Ordering::SeqCst);
         let _ = s.get_sensor_angle();

@@ -395,6 +395,58 @@ pub fn apply_calib2d_result<const N: usize, const S: usize, const LUT_N: usize>(
     }
 }
 
+/// Resolve the active node ID across the 3-tier boot hierarchy:
+/// 1. Valid BareBoot mailbox dynamic address (persisted to NVM if changed).
+/// 2. Valid NVM-persisted node ID.
+/// 3. Hardware UID-derived fallback.
+///
+/// Returns `(active_node_id, should_persist_to_nvm)`.
+pub fn resolve_boot_node_id(
+    mailbox_valid: bool,
+    dynamic_node_id: u8,
+    nvm_node_id: u8,
+    uid_node_id: u8,
+) -> (u8, bool) {
+    if mailbox_valid && crate::is_valid_node_id(dynamic_node_id) {
+        (dynamic_node_id, nvm_node_id != dynamic_node_id)
+    } else if crate::is_valid_node_id(nvm_node_id) {
+        (nvm_node_id, false)
+    } else {
+        (uid_node_id, false)
+    }
+}
+
+/// Populate per-axis [`SafetyConfig`](crate::safety::SafetyConfig) limits from
+/// the axis's [`SharedServoState`](crate::kinematics::SharedServoState) and
+/// disable guards that would false-trip during 1-DOF calibration, 2-DOF sweeps,
+/// or coupled joint-space operation.
+#[cfg(feature = "kinematics")]
+pub fn apply_dc_safety_overrides(
+    cfg: &mut crate::safety::SafetyConfig,
+    s: &crate::kinematics::SharedServoState,
+    is_1d_calib: bool,
+    is_2d_calib: bool,
+    is_coupled_pair: bool,
+) {
+    cfg.min_position = s.min_position_limit;
+    cfg.max_position = s.max_position_limit;
+    cfg.velocity_limit = s.velocity_limit;
+    cfg.voltage_limit = s.voltage_limit;
+    cfg.i_peak_max = s.current_limit;
+    cfg.i_cont = s.current_limit * 0.6;
+    cfg.stall_timeout_ms = if is_1d_calib { 0 } else { s.stall_timeout_ms };
+    if is_2d_calib {
+        cfg.stall_timeout_ms = 0;
+        cfg.max_enable_step_rad = 0.0;
+    }
+    if is_coupled_pair {
+        cfg.stall_timeout_ms = 0;
+        cfg.runaway_timeout_ms = 0;
+        cfg.max_enable_step_rad = 0.0;
+        cfg.max_angle_jump_rad = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,6 +25,7 @@ pub mod enums;
 pub mod hybrid_stepper;
 pub mod observer;
 pub mod sensorless;
+pub mod sensorless_bench;
 pub mod sensorless_diag;
 pub mod stepper;
 
