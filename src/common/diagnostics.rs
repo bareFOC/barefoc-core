@@ -191,6 +191,40 @@ impl RawHilTelemetry {
     }
 }
 
+/// Communication heartbeat, warning LED, and telemetry log cadence derived
+/// once per control loop tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommLedStatus {
+    /// Whether host bus traffic was seen within the heartbeat timeout window.
+    pub connected: bool,
+    /// Whether a warning condition (missing sensor or control-table error) is active.
+    pub has_warning: bool,
+    /// Control-loop ticks between status log lines (`100` armed, `500` idle).
+    pub log_interval: u32,
+}
+
+/// Evaluate communication heartbeat connection state, warning LED state, and
+/// status log decimation interval with wrap-safe millisecond arithmetic.
+#[inline]
+pub const fn evaluate_comm_led_status(
+    host_seen: bool,
+    last_ms: u32,
+    now_ms: u32,
+    timeout_ms: u32,
+    sensor_detected: bool,
+    ct_err: u16,
+    any_enabled: bool,
+) -> CommLedStatus {
+    let connected = host_seen && now_ms.wrapping_sub(last_ms) < timeout_ms;
+    let has_warning = !sensor_detected || ct_err != 0;
+    let log_interval = if any_enabled { 100 } else { 500 };
+    CommLedStatus {
+        connected,
+        has_warning,
+        log_interval,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +303,32 @@ mod tests {
         assert!(sat.phase_current_a.is_nan());
         assert!(sat.phase_current_b.is_nan());
         assert!(sat.phase_current_c.is_nan());
+    }
+
+    #[test]
+    fn test_evaluate_comm_led_status_wrap_and_warnings() {
+        let s = evaluate_comm_led_status(true, u32::MAX - 500, 499, 1500, true, 0, true);
+        assert_eq!(
+            s,
+            CommLedStatus {
+                connected: true,
+                has_warning: false,
+                log_interval: 100,
+            }
+        );
+
+        let expired = evaluate_comm_led_status(true, 100, 1600, 1500, true, 0, false);
+        assert!(!expired.connected);
+        assert!(!expired.has_warning);
+        assert_eq!(expired.log_interval, 500);
+
+        let unseen = evaluate_comm_led_status(false, 100, 200, 1500, false, 0, false);
+        assert!(!unseen.connected);
+        assert!(unseen.has_warning);
+
+        let err = evaluate_comm_led_status(true, 100, 200, 1500, true, 0x04, true);
+        assert!(err.connected);
+        assert!(err.has_warning);
+        assert_eq!(err.log_interval, 100);
     }
 }

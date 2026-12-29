@@ -18,9 +18,11 @@ use crate::traits::sensor::Sensor;
 use crate::kinematics::{
     calibration::{Autonomous2DCalibrator, CalibCommand, Unwrap2D},
     BoundaryLut2D, Calib2DResult, CoupledDifferential, DcRunnerState, KinematicsConfig,
-    SharedServoState, Transmission,
+    Transmission,
 };
-#[cfg(feature = "kinematics-2dof")]
+#[cfg(feature = "kinematics")]
+use crate::kinematics::{calibration::AutonomousCalibrator, SharedServoState};
+#[cfg(feature = "kinematics")]
 use crate::motor::enums::MotionControlType;
 #[cfg(feature = "kinematics-2dof")]
 use crate::sensors::lut::SensorLut1D;
@@ -1163,6 +1165,182 @@ pub fn non_pair_motor_target<const N: usize>(
     }
 }
 
+/// Side-effect abstraction required by 1-DOF limit-discovery orchestration helpers.
+#[cfg(feature = "kinematics")]
+pub trait DcLimitCalibHost {
+    /// Publish that 1-DOF limit discovery started on motor `idx`
+    /// (`calib_cmd = 0`, `enabled = true`, `controller_mode = velocity`).
+    fn on_started(&mut self, idx: usize);
+    /// Publish that 1-DOF limit discovery was aborted on motor `idx`
+    /// (`calib_cmd = 0`, `enabled = false`, restored `controller_mode`).
+    fn on_aborted(&mut self, idx: usize, controller_mode: u8);
+    /// Publish completed limits `(min_p, max_p)` on motor `idx`.
+    /// `controller_mode` is `Some(mode)` when restored from saved probe state,
+    /// or `None` when no saved mode was recorded and the motor was disabled directly.
+    fn on_completed(&mut self, idx: usize, min_p: f32, max_p: f32, controller_mode: Option<u8>);
+    /// Publish a failed 1-DOF limit discovery on motor `idx`.
+    /// `controller_mode` is `Some(mode)` when restored from saved probe state,
+    /// or `None` when no saved mode was recorded and the motor was disabled directly.
+    fn on_error(&mut self, idx: usize, controller_mode: Option<u8>);
+    /// Request an asynchronous read/write control-table sync.
+    fn request_rw_sync(&mut self);
+    /// Request persisting the updated limits to non-volatile storage.
+    fn request_flash_save(&mut self);
+}
+
+/// Handle pending 1-DOF limit-discovery commands (`calib_cmd == 1` start,
+/// `calib_cmd == 2 | 8` abort) for motor `idx`.
+///
+/// Uses [`plan_dc_calibration_probe`], [`enter_calibration_probe`], and
+/// [`restore_calibration_probe`] to mirror the DC runner's exact probe setup
+/// and teardown semantics. Returns `true` if a command transition occurred.
+#[cfg(feature = "kinematics")]
+#[allow(clippy::too_many_arguments)]
+pub fn handle_1dof_calib_commands<'clk, S, D, CS, C, H>(
+    idx: usize,
+    calibrator: &mut AutonomousCalibrator,
+    saved_mode: &mut Option<DcCalibSavedMode>,
+    motor: &mut DCMotor<'clk, S, D, CS, C>,
+    state: &mut SharedServoState,
+    has_current_sense: bool,
+    calib_max_current_a: f32,
+    calib_max_voltage_v: f32,
+    clock: &C,
+    host: &mut H,
+) -> bool
+where
+    S: Sensor<C>,
+    D: DCDriver,
+    CS: CurrentSense,
+    C: Clock,
+    H: DcLimitCalibHost,
+{
+    if state.calib_cmd == 1 && !calibrator.is_discovering_limits() {
+        let plan = plan_dc_calibration_probe(
+            state.current_limit,
+            state.voltage_limit,
+            has_current_sense,
+            calib_max_current_a,
+            calib_max_voltage_v,
+        );
+        calibrator.config.probe_current_a = plan.probe_current_a;
+        calibrator.config.probe_voltage_v = plan.probe_voltage_v;
+        calibrator.config.probe_limit = plan.probe_limit;
+        let saved = enter_calibration_probe(
+            motor,
+            state.controller_mode,
+            has_current_sense,
+            DcProbeLimits::new(plan.probe_limit, plan.probe_voltage_v, calib_max_current_a),
+        );
+        *saved_mode = Some(saved);
+        calibrator.start_discover_limits(clock.now_us());
+        host.on_started(idx);
+        state.calib_cmd = 0;
+        state.enabled = true;
+        state.controller_mode = MotionControlType::velocity as u8;
+        host.request_rw_sync();
+        true
+    } else if (state.calib_cmd == 2 || state.calib_cmd == 8) && calibrator.is_discovering_limits() {
+        calibrator.abort();
+        let mode = if let Some(saved) = saved_mode.take() {
+            let restored = restore_calibration_probe(motor, saved, state.current_limit);
+            state.controller_mode = restored;
+            restored
+        } else {
+            motor.disable();
+            state.controller_mode
+        };
+        host.on_aborted(idx, mode);
+        state.calib_cmd = 0;
+        state.enabled = false;
+        host.request_rw_sync();
+        true
+    } else {
+        false
+    }
+}
+
+/// Advance one control tick of an active 1-DOF limit-discovery sweep on motor `idx`.
+///
+/// Handles `Ok(None)`, `Ok(Some((min_p, max_p)))`, and `Err(_)` from
+/// [`AutonomousCalibrator::step_discover_limits`]. Returns `true` if the
+/// calibrator was active and consumed this tick.
+#[cfg(feature = "kinematics")]
+pub fn step_1dof_limit_discovery<'clk, S, D, CS, C, H>(
+    idx: usize,
+    calibrator: &mut AutonomousCalibrator,
+    saved_mode: &mut Option<DcCalibSavedMode>,
+    motor: &mut DCMotor<'clk, S, D, CS, C>,
+    normal_current_limit: f32,
+    clock: &C,
+    host: &mut H,
+) -> bool
+where
+    S: Sensor<C>,
+    D: DCDriver,
+    CS: CurrentSense,
+    C: Clock,
+    DCMotor<'clk, S, D, CS, C>: crate::kinematics::actuator::motor::MotorControl<C>,
+    H: DcLimitCalibHost,
+{
+    if !calibrator.is_discovering_limits() {
+        return false;
+    }
+    match calibrator.step_discover_limits(motor, clock) {
+        Ok(None) => {}
+        Ok(Some((min_p, max_p))) => {
+            let restored = if let Some(saved) = saved_mode.take() {
+                Some(restore_calibration_probe(motor, saved, normal_current_limit))
+            } else {
+                motor.disable();
+                None
+            };
+            host.on_completed(idx, min_p, max_p, restored);
+            host.request_rw_sync();
+            host.request_flash_save();
+        }
+        Err(_) => {
+            let restored = if let Some(saved) = saved_mode.take() {
+                Some(restore_calibration_probe(motor, saved, normal_current_limit))
+            } else {
+                motor.disable();
+                None
+            };
+            host.on_error(idx, restored);
+            host.request_rw_sync();
+        }
+    }
+    true
+}
+
+/// Decision returned by [`evaluate_pwm_freq_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PwmFreqDecision {
+    /// Desired frequency already matches the active frequency.
+    Unchanged,
+    /// At least one motor is armed; revert the control-table value to `active_hz`.
+    RejectArmed(u32),
+    /// All motors are disarmed; safe to apply the new PWM frequency (Hz).
+    Apply(u32),
+}
+
+/// Guard runtime PWM frequency changes so timers are only reconfigured while
+/// all motors are disarmed.
+#[inline]
+pub const fn evaluate_pwm_freq_change(
+    desired_hz: u32,
+    active_hz: u32,
+    any_armed: bool,
+) -> PwmFreqDecision {
+    if desired_hz == active_hz {
+        PwmFreqDecision::Unchanged
+    } else if any_armed {
+        PwmFreqDecision::RejectArmed(active_hz)
+    } else {
+        PwmFreqDecision::Apply(desired_hz)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2037,5 +2215,173 @@ mod tests {
         assert_eq!(table.coupling_mask(), 0x01);
         let _ = applied;
         assert_eq!(table.joint_name(0), "pan");
+    }
+
+    #[test]
+    fn evaluate_pwm_freq_change_guards_armed_motors() {
+        assert_eq!(
+            evaluate_pwm_freq_change(25_000, 25_000, false),
+            PwmFreqDecision::Unchanged
+        );
+        assert_eq!(
+            evaluate_pwm_freq_change(25_000, 25_000, true),
+            PwmFreqDecision::Unchanged
+        );
+        assert_eq!(
+            evaluate_pwm_freq_change(40_000, 25_000, true),
+            PwmFreqDecision::RejectArmed(25_000)
+        );
+        assert_eq!(
+            evaluate_pwm_freq_change(40_000, 25_000, false),
+            PwmFreqDecision::Apply(40_000)
+        );
+    }
+
+    #[cfg(feature = "kinematics")]
+    struct FakeLimitCalibHost {
+        started: Option<usize>,
+        aborted: Option<(usize, u8)>,
+        completed: Option<(usize, f32, f32, Option<u8>)>,
+        errored: Option<(usize, Option<u8>)>,
+        rw_syncs: usize,
+        flash_saves: usize,
+    }
+
+    #[cfg(feature = "kinematics")]
+    impl FakeLimitCalibHost {
+        fn new() -> Self {
+            Self {
+                started: None,
+                aborted: None,
+                completed: None,
+                errored: None,
+                rw_syncs: 0,
+                flash_saves: 0,
+            }
+        }
+    }
+
+    #[cfg(feature = "kinematics")]
+    impl DcLimitCalibHost for FakeLimitCalibHost {
+        fn on_started(&mut self, idx: usize) {
+            self.started = Some(idx);
+        }
+        fn on_aborted(&mut self, idx: usize, controller_mode: u8) {
+            self.aborted = Some((idx, controller_mode));
+        }
+        fn on_completed(&mut self, idx: usize, min_p: f32, max_p: f32, controller_mode: Option<u8>) {
+            self.completed = Some((idx, min_p, max_p, controller_mode));
+        }
+        fn on_error(&mut self, idx: usize, controller_mode: Option<u8>) {
+            self.errored = Some((idx, controller_mode));
+        }
+        fn request_rw_sync(&mut self) {
+            self.rw_syncs += 1;
+        }
+        fn request_flash_save(&mut self) {
+            self.flash_saves += 1;
+        }
+    }
+
+    #[cfg(feature = "kinematics")]
+    #[test]
+    fn handle_1dof_calib_commands_start_and_abort_lifecycle() {
+        use crate::kinematics::calibration::autonomous::CalibrationConfig;
+        use crate::kinematics::SharedServoDefaults;
+
+        let clock = TestClock::new();
+        clock.us.set(1_234);
+        let mut motor: TestMotor<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.torque_controller = TorqueControlType::voltage;
+
+        let mut state = SharedServoState::new_with_defaults(SharedServoDefaults::default());
+        state.current_limit = 1.2;
+        state.voltage_limit = 10.0;
+        state.controller_mode = MotionControlType::angle as u8;
+        state.calib_cmd = 1;
+
+        let mut cal = AutonomousCalibrator::new(CalibrationConfig::default());
+        let mut saved = None;
+        let mut host = FakeLimitCalibHost::new();
+
+        // Start command enters probe mode and starts limit discovery.
+        assert!(handle_1dof_calib_commands(
+            1, &mut cal, &mut saved, &mut motor, &mut state, false, 0.5, 4.8, &clock, &mut host,
+        ));
+        assert!(cal.is_discovering_limits());
+        assert!(saved.is_some());
+        assert_eq!(host.started, Some(1));
+        assert_eq!(host.rw_syncs, 1);
+        assert_eq!(state.calib_cmd, 0);
+        assert!(state.enabled);
+        assert_eq!(state.controller_mode, MotionControlType::velocity as u8);
+        assert_eq!(cal.config.probe_voltage_v, 4.8);
+        assert!((cal.config.probe_limit - 3.84).abs() < 1e-6);
+
+        // No-op when idle cmd.
+        assert!(!handle_1dof_calib_commands(
+            1, &mut cal, &mut saved, &mut motor, &mut state, false, 0.5, 4.8, &clock, &mut host,
+        ));
+
+        // Reset command (8) aborts active discovery and restores saved mode.
+        state.calib_cmd = 8;
+        assert!(handle_1dof_calib_commands(
+            1, &mut cal, &mut saved, &mut motor, &mut state, false, 0.5, 4.8, &clock, &mut host,
+        ));
+        assert!(!cal.is_discovering_limits());
+        assert!(saved.is_none());
+        assert_eq!(host.aborted, Some((1, MotionControlType::angle as u8)));
+        assert_eq!(host.rw_syncs, 2);
+        assert!(!state.enabled);
+        assert_eq!(state.calib_cmd, 0);
+        assert_eq!(state.controller_mode, MotionControlType::angle as u8);
+        assert_eq!(motor.current_limit, 1.2);
+    }
+
+    #[cfg(feature = "kinematics")]
+    #[test]
+    fn step_1dof_limit_discovery_handles_idle_progress_and_error() {
+        use crate::kinematics::calibration::autonomous::CalibrationConfig;
+
+        let clock = TestClock::new();
+        let mut motor: TestMotor<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.enable();
+        let mut cal = AutonomousCalibrator::new(CalibrationConfig {
+            stall_confirm_samples: 1,
+            timeout_us: 1000,
+            ..CalibrationConfig::default()
+        });
+        let mut saved = None;
+        let mut host = FakeLimitCalibHost::new();
+
+        // Idle calibrator does not consume the tick.
+        assert!(!step_1dof_limit_discovery(
+            0, &mut cal, &mut saved, &mut motor, 1.5, &clock, &mut host,
+        ));
+
+        // Active calibrator with invalid limits (DummySensor always reads 0.0 -> max <= min).
+        saved = Some(DcCalibSavedMode {
+            torque_controller: TorqueControlType::voltage,
+            controller_mode: MotionControlType::angle as u8,
+        });
+        cal.start_discover_limits(0);
+        // First tick hits min stall -> transitions to SeekMax (Ok(None)).
+        assert!(step_1dof_limit_discovery(
+            0, &mut cal, &mut saved, &mut motor, 1.5, &clock, &mut host,
+        ));
+        assert!(host.completed.is_none());
+        assert!(host.errored.is_none());
+
+        // Second tick hits max stall at 0.0 <= 0.0 -> InvalidLimits error.
+        assert!(step_1dof_limit_discovery(
+            0, &mut cal, &mut saved, &mut motor, 1.5, &clock, &mut host,
+        ));
+        assert_eq!(host.errored, Some((0, Some(MotionControlType::angle as u8))));
+        assert_eq!(host.rw_syncs, 1);
+        assert_eq!(host.flash_saves, 0);
+        assert_eq!(motor.enabled, 0);
+        assert!(saved.is_none());
     }
 }

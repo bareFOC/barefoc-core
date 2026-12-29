@@ -11,15 +11,18 @@
 
 pub mod commissioning;
 
+#[cfg(feature = "kinematics")]
+pub use commissioning::{handle_1dof_calib_commands, step_1dof_limit_discovery, DcLimitCalibHost};
 #[cfg(feature = "kinematics-2dof")]
 pub use commissioning::{
     abort_2dof_pair, apply_calib2d_result, Calib2DApply, DcCalib2DConfig, DcCalib2DEnv,
     DcCalib2DHost, DcCalib2DRuntime,
 };
 pub use commissioning::{
-    classify_dc_calib_command, enter_calibration_probe, plan_dc_calibration_probe,
-    restore_calibration_probe, step_supervisor, DcCalibCommandAction, DcCalibProbePlan,
-    DcCalibSavedMode, DcFreedriveTravel, DcProbeLimits, DcSupervisorOutput, DcSupervisorState,
+    classify_dc_calib_command, enter_calibration_probe, evaluate_pwm_freq_change,
+    plan_dc_calibration_probe, restore_calibration_probe, step_supervisor, DcCalibCommandAction,
+    DcCalibProbePlan, DcCalibSavedMode, DcFreedriveTravel, DcProbeLimits, DcSupervisorOutput,
+    DcSupervisorState, PwmFreqDecision,
 };
 
 use core::ops::{Deref, DerefMut};

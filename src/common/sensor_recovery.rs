@@ -83,6 +83,41 @@ pub const fn should_recover_sensor_slot(
     fault && (loop_count.wrapping_add((slot_idx as u32) * 32) & 0x3FF) == 0
 }
 
+/// Action returned by [`evaluate_sensor_recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorRecoveryAction {
+    /// No bus/sensor recovery required this tick.
+    None,
+    /// Recover the bus and re-apply cached sensor configuration.
+    RecoverBusAndReconfig,
+}
+
+/// Map a slot recovery trigger into an explicit recovery action.
+#[inline]
+pub const fn evaluate_sensor_recovery(should_recover: bool) -> SensorRecoveryAction {
+    if should_recover {
+        SensorRecoveryAction::RecoverBusAndReconfig
+    } else {
+        SensorRecoveryAction::None
+    }
+}
+
+/// Filter a 3D magnetic field sample before feeding it into 2-DOF angle
+/// unwrapping.
+///
+/// Rejects saturated norms (`>= 160.0`) and degenerate identical-axis reads
+/// where `|x - y| < 1e-3 && |y - z| < 1e-3`.
+#[inline]
+pub fn should_accept_2dof_mag_sample(
+    norm: f32,
+    _prev_xyz: [f32; 4],
+    new_xyz: [f32; 4],
+) -> bool {
+    let same_xyz = libm::fabsf(new_xyz[0] - new_xyz[1]) < 1e-3
+        && libm::fabsf(new_xyz[1] - new_xyz[2]) < 1e-3;
+    norm < 160.0 && !same_xyz
+}
+
 /// Tracks unwrapped 2-DOF joint angles and finite-difference velocities over
 /// wrapping microsecond timestamps.
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,5 +189,20 @@ mod tests {
         tr.update([0.01, -0.02], 499); // dt = 1000 µs = 1 ms
         assert!((tr.velocities[0] - 10.0).abs() < 0.05);
         assert!((tr.velocities[1] + 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_evaluate_sensor_recovery_and_mag_filter() {
+        assert_eq!(evaluate_sensor_recovery(false), SensorRecoveryAction::None);
+        assert_eq!(
+            evaluate_sensor_recovery(true),
+            SensorRecoveryAction::RecoverBusAndReconfig
+        );
+
+        let prev = [0.0; 4];
+        assert!(should_accept_2dof_mag_sample(45.0, prev, [10.0, 20.0, 30.0, 45.0]));
+        assert!(!should_accept_2dof_mag_sample(160.0, prev, [10.0, 20.0, 30.0, 160.0]));
+        assert!(!should_accept_2dof_mag_sample(20.0, prev, [5.0, 5.0, 5.0, 20.0]));
+        assert!(!should_accept_2dof_mag_sample(0.0, prev, [0.0, 0.0, 0.0, 0.0]));
     }
 }
