@@ -34,6 +34,9 @@ pub struct SafetyConfig {
     pub i2t_limit: f32,
     /// Instantaneous peak current ceiling `I_peak_max` (A). Disabled when `<= 0.0`.
     pub i_peak_max: f32,
+    /// Optional hardware-envelope instantaneous overcurrent trip (A), evaluated
+    /// independently of runtime `i_peak_max`. Disabled when `<= 0.0`.
+    pub hard_overcurrent_a: f32,
     /// MOSFET stage thermal limit (°C). Disabled when `<= 0.0`.
     pub temp_limit_mosfet: f32,
     /// MCU silicon thermal limit (°C). Disabled when `<= 0.0`.
@@ -74,6 +77,7 @@ impl Default for SafetyConfig {
             i_cont: 0.6,
             i2t_limit: 2.0,
             i_peak_max: 2.5,
+            hard_overcurrent_a: 0.0,
             temp_limit_mosfet: 85.0,
             temp_limit_mcu: 105.0,
             temp_limit_motor: 90.0,
@@ -329,9 +333,12 @@ impl SafetySupervisor {
             self.latched_faults |= error_flags::OVERVOLTAGE;
         }
 
-        // 4. I²t thermal current protection + instantaneous peak ceiling
+        // 4. I²t thermal current protection + instantaneous peak & hard ceiling
         let abs_i = libm::fabsf(input.current_a);
         if self.config.i_peak_max > 0.0 && abs_i > self.config.i_peak_max {
+            self.latched_faults |= error_flags::OVERCURRENT;
+        }
+        if self.config.hard_overcurrent_a > 0.0 && abs_i > self.config.hard_overcurrent_a {
             self.latched_faults |= error_flags::OVERCURRENT;
         }
         if self.config.i_cont > 0.0 && self.config.i2t_limit > 0.0 && dt_s > 0.0 {
@@ -692,6 +699,19 @@ mod tests {
         // Instantaneous peak ceiling trips in 1 tick
         sup.clear_faults();
         inp.current_a = 4.5;
+        let out = sup.evaluate(&inp);
+        assert!(out.disarm);
+        assert_ne!(out.fault_flags & error_flags::OVERCURRENT, 0);
+    }
+
+    #[test]
+    fn hard_overcurrent_trips_independent_of_i_peak_max() {
+        let mut cfg = SafetyConfig::default();
+        cfg.i_peak_max = 5.0;
+        cfg.hard_overcurrent_a = 0.6;
+        let mut sup = SafetySupervisor::new(cfg);
+        let mut inp = base_input();
+        inp.current_a = 0.65;
         let out = sup.evaluate(&inp);
         assert!(out.disarm);
         assert_ne!(out.fault_flags & error_flags::OVERCURRENT, 0);

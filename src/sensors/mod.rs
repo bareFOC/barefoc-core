@@ -31,10 +31,13 @@ pub mod discovery;
 pub mod encoder;
 pub mod generic;
 pub mod hall;
+pub mod lut;
 pub mod magnetic_analog;
 pub mod magnetic_i2c;
 pub mod magnetic_pwm;
 pub mod magnetic_spi;
 pub mod proxy;
 
+pub use lut::SensorLut1D;
+pub use magnetic_i2c::SharedI2cDevice;
 pub use magnetic_spi::SharedSpiDevice;

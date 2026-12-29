@@ -266,6 +266,37 @@ impl<C: Clock, I2C: i2c::I2c> SensorRuntimeConfig for MagneticSensorI2C<C, I2C> 
         }
     }
 }
+/// Shared I²C device wrapper borrowing a `RefCell<BUS>` for multi-sensor I²C buses.
+///
+/// Mirrors [`crate::sensors::SharedSpiDevice`] so multiple drivers can share a
+/// single blocking `embedded-hal` v1.0 I²C bus on a single-threaded executor.
+pub struct SharedI2cDevice<'a, BUS> {
+    bus: &'a RefCell<BUS>,
+}
+
+impl<'a, BUS> SharedI2cDevice<'a, BUS> {
+    /// Wrap a shared `RefCell<BUS>` reference.
+    pub fn new(bus: &'a RefCell<BUS>) -> Self {
+        Self { bus }
+    }
+}
+
+impl<'a, BUS: embedded_hal::i2c::ErrorType> embedded_hal::i2c::ErrorType
+    for SharedI2cDevice<'a, BUS>
+{
+    type Error = BUS::Error;
+}
+
+impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice<'a, BUS> {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [embedded_hal::i2c::Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        self.bus.borrow_mut().transaction(address, operations)
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -486,6 +517,28 @@ mod tests {
 
         drop(s);
         i2c.done();
+    }
+
+    #[test]
+    fn shared_i2c_device_forwards_transactions() {
+        use embedded_hal::i2c::{I2c, Operation};
+        let expectations = [
+            I2cTransaction::transaction_start(0x36),
+            I2cTransaction::write(0x36, vec![0x0C]),
+            I2cTransaction::read(0x36, vec![0x01, 0x23]),
+            I2cTransaction::transaction_end(0x36),
+        ];
+        let bus = RefCell::new(I2cMock::new(&expectations));
+        let mut dev = SharedI2cDevice::new(&bus);
+        let mut rx = [0u8; 2];
+        assert!(dev
+            .transaction(
+                0x36,
+                &mut [Operation::Write(&[0x0C]), Operation::Read(&mut rx)],
+            )
+            .is_ok());
+        assert_eq!(rx, [0x01, 0x23]);
+        bus.into_inner().done();
     }
 
     // -----------------------------------------------------------------

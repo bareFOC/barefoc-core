@@ -59,6 +59,9 @@ pub struct SharedServoState {
     pub velocity_limit: f32,
     pub min_position_limit: f32,
     pub max_position_limit: f32,
+    /// User-space mechanical zero offset (rad), subtracted from raw shaft angle
+    /// when reporting position and added to target in closed-loop angle mode.
+    pub zero_offset: f32,
     pub stall_timeout_ms: u32,
     pub hardware_error_status: u16,
     pub bus_voltage: f32,
@@ -78,6 +81,8 @@ pub struct SharedServoState {
     pub sensor_gain: u8,
     pub sensor_offset_1: i8,
     pub sensor_offset_2: i8,
+    /// Sensor direction sign (`1` = `Direction::CW`, `-1` = `Direction::CCW`).
+    pub sensor_direction: i8,
     pub mag_x: f32,
     pub mag_y: f32,
     pub mag_z: f32,
@@ -101,6 +106,7 @@ impl SharedServoState {
             velocity_limit: defaults.velocity_limit,
             min_position_limit: 0.0,
             max_position_limit: 0.0,
+            zero_offset: 0.0,
             stall_timeout_ms: 200,
             hardware_error_status: 0,
             bus_voltage: defaults.voltage_limit,
@@ -120,6 +126,7 @@ impl SharedServoState {
             sensor_gain: 0,
             sensor_offset_1: 0,
             sensor_offset_2: 0,
+            sensor_direction: -1,
             mag_x: 0.0,
             mag_y: 0.0,
             mag_z: 0.0,
@@ -143,6 +150,7 @@ impl SharedServoState {
         self.velocity_limit = other.velocity_limit;
         self.min_position_limit = other.min_position_limit;
         self.max_position_limit = other.max_position_limit;
+        self.zero_offset = other.zero_offset;
         self.stall_timeout_ms = other.stall_timeout_ms;
         self.calib_cmd = other.calib_cmd;
         self.sensor_bus_freq_hz = other.sensor_bus_freq_hz;
@@ -155,6 +163,152 @@ impl SharedServoState {
         self.sensor_gain = other.sensor_gain;
         self.sensor_offset_1 = other.sensor_offset_1;
         self.sensor_offset_2 = other.sensor_offset_2;
+        self.sensor_direction = other.sensor_direction;
+    }
+
+    /// Copy runner-owned read-only telemetry fields from another state, leaving
+    /// host-writable fields (`target`, `enabled`, `calib_cmd`, limits, PID gains,
+    /// sensor config) untouched so an async comms sync cannot revert an in-flight
+    /// host write.
+    pub fn copy_ro_from(&mut self, other: &Self) {
+        self.current_angle = other.current_angle;
+        self.current_velocity = other.current_velocity;
+        self.current_ma = other.current_ma;
+        self.hardware_error_status = other.hardware_error_status;
+        self.bus_voltage = other.bus_voltage;
+        self.temperature_c = other.temperature_c;
+        self.status = other.status;
+        self.sensor_fault_status = other.sensor_fault_status;
+        self.mag_x = other.mag_x;
+        self.mag_y = other.mag_y;
+        self.mag_z = other.mag_z;
+        self.mag_norm = other.mag_norm;
+    }
+
+    /// Hydrate an array of [`SharedServoState`] instances from persisted
+    /// [`ControlTable`] registers (gains, limits, sensor config, per-motor
+    /// direction and homing offset).
+    pub fn hydrate_all_from_control_table(
+        motors: &mut [Self],
+        table: &crate::control_table::ControlTable,
+    ) {
+        use crate::control_table::{
+            REG_POS_P_GAIN, REG_VELOCITY_LIMIT, REG_VEL_D_GAIN, REG_VEL_I_GAIN, REG_VEL_P_GAIN,
+            REG_VOLTAGE_LIMIT,
+        };
+        let persisted_p_ang = table.read_f32(REG_POS_P_GAIN);
+        let persisted_v_p = table.read_f32(REG_VEL_P_GAIN);
+        let persisted_v_i = table.read_f32(REG_VEL_I_GAIN);
+        let persisted_v_d = table.read_f32(REG_VEL_D_GAIN);
+        let persisted_v_lim = table.read_f32(REG_VOLTAGE_LIMIT);
+        let persisted_vel_lim = table.read_f32(REG_VELOCITY_LIMIT);
+        let persisted_bus_hz = table.sensor_bus_freq_hz();
+        let persisted_range = table.sensor_range();
+        let persisted_avg = table.sensor_averaging();
+        let persisted_crc = if table.sensor_crc_enable() {
+            1u8
+        } else {
+            0u8
+        };
+        let persisted_tempco = table.sensor_tempco();
+        let persisted_read_mode = table.sensor_read_mode();
+        let persisted_gain_channel = table.sensor_gain_channel();
+        let persisted_gain = table.sensor_gain();
+        let persisted_offset_1 = table.sensor_offset_1();
+        let persisted_offset_2 = table.sensor_offset_2();
+        if persisted_p_ang.is_finite() && persisted_p_ang > 0.0 {
+            for m in motors.iter_mut() {
+                m.p_angle = persisted_p_ang;
+                if persisted_v_p.is_finite() && persisted_v_p > 0.0 {
+                    m.pid_vel_p = persisted_v_p;
+                }
+                if persisted_v_i.is_finite() && persisted_v_i >= 0.0 {
+                    m.pid_vel_i = persisted_v_i;
+                }
+                if persisted_v_d.is_finite() && persisted_v_d >= 0.0 {
+                    m.pid_vel_d = persisted_v_d;
+                }
+                if persisted_v_lim.is_finite() && persisted_v_lim > 0.0 {
+                    m.voltage_limit = persisted_v_lim;
+                }
+                if persisted_vel_lim.is_finite() && persisted_vel_lim > 0.0 {
+                    m.velocity_limit = persisted_vel_lim;
+                }
+                if persisted_bus_hz > 0 {
+                    m.sensor_bus_freq_hz = persisted_bus_hz;
+                }
+                m.sensor_range = persisted_range;
+                m.sensor_averaging = persisted_avg;
+                m.sensor_crc_enable = persisted_crc;
+                m.sensor_tempco = persisted_tempco;
+                m.sensor_read_mode = persisted_read_mode;
+                m.sensor_gain_channel = persisted_gain_channel;
+                m.sensor_gain = persisted_gain;
+                m.sensor_offset_1 = persisted_offset_1;
+                m.sensor_offset_2 = persisted_offset_2;
+            }
+        }
+        let persisted_min_pos = table.min_position_limit();
+        let persisted_max_pos = table.max_position_limit();
+        for (i, m) in motors.iter_mut().enumerate() {
+            let d = table.motor_sensor_direction(i) as i8;
+            if d == 1 || d == -1 {
+                m.sensor_direction = d;
+            }
+            let zo = table.motor_homing_offset(i);
+            if zo.is_finite() {
+                m.zero_offset = zo;
+            }
+            if persisted_min_pos.is_finite()
+                && persisted_max_pos.is_finite()
+                && persisted_min_pos < persisted_max_pos
+            {
+                m.min_position_limit = persisted_min_pos;
+                m.max_position_limit = persisted_max_pos;
+            }
+        }
+    }
+
+    /// Mirror live runner motor state (selected motor's tuning/limits, bus-0
+    /// sensor configuration, and per-motor direction/homing offset) back into
+    /// a [`ControlTable`].
+    pub fn sync_to_control_table(
+        motors: &[Self],
+        sel: usize,
+        table: &mut crate::control_table::ControlTable,
+    ) {
+        use crate::control_table::{
+            REG_CURRENT_LIMIT, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT, REG_POS_P_GAIN,
+            REG_VELOCITY_LIMIT, REG_VEL_D_GAIN, REG_VEL_I_GAIN, REG_VEL_P_GAIN, REG_VOLTAGE_LIMIT,
+        };
+        if motors.is_empty() {
+            return;
+        }
+        let s = &motors[sel.min(motors.len() - 1)];
+        table.write_f32(REG_POS_P_GAIN, s.p_angle);
+        table.write_f32(REG_VEL_P_GAIN, s.pid_vel_p);
+        table.write_f32(REG_VEL_I_GAIN, s.pid_vel_i);
+        table.write_f32(REG_VEL_D_GAIN, s.pid_vel_d);
+        table.write_f32(REG_VOLTAGE_LIMIT, s.voltage_limit);
+        table.write_f32(REG_VELOCITY_LIMIT, s.velocity_limit);
+        table.write_f32(REG_CURRENT_LIMIT, s.current_limit);
+        table.write_f32(REG_MIN_POSITION_LIMIT, s.min_position_limit);
+        table.write_f32(REG_MAX_POSITION_LIMIT, s.max_position_limit);
+        let m0 = &motors[0];
+        table.set_sensor_bus_freq_hz(m0.sensor_bus_freq_hz);
+        table.set_sensor_range(m0.sensor_range);
+        table.set_sensor_averaging(m0.sensor_averaging);
+        table.set_sensor_crc_enable(m0.sensor_crc_enable != 0);
+        table.set_sensor_tempco(m0.sensor_tempco);
+        table.set_sensor_read_mode(m0.sensor_read_mode);
+        table.set_sensor_gain_channel(m0.sensor_gain_channel);
+        table.set_sensor_gain(m0.sensor_gain);
+        table.set_sensor_offset_1(m0.sensor_offset_1);
+        table.set_sensor_offset_2(m0.sensor_offset_2);
+        for (i, m) in motors.iter().take(4).enumerate() {
+            table.set_motor_sensor_direction(i, m.sensor_direction as u8);
+            table.set_motor_homing_offset(i, m.zero_offset);
+        }
     }
 }
 
@@ -276,6 +430,26 @@ mod tests {
         assert!((state.voltage_limit - 6.0).abs() < 1e-6);
         assert!(!state.enabled);
 
+        let mut ct = crate::control_table::ControlTable::new();
+        let mut motors = [state; 2];
+        motors[0].p_angle = 12.5;
+        motors[0].pid_vel_p = 0.75;
+        motors[0].pid_vel_i = 4.5;
+        motors[0].pid_vel_d = 0.01;
+        motors[0].voltage_limit = 7.25;
+        motors[0].velocity_limit = 15.0;
+        motors[0].sensor_direction = -1;
+        motors[1].zero_offset = 0.42;
+        SharedServoState::sync_to_control_table(&motors, 0, &mut ct);
+
+        let mut hydrated = [SharedServoState::new_with_defaults(SharedServoDefaults::default()); 2];
+        SharedServoState::hydrate_all_from_control_table(&mut hydrated, &ct);
+        assert!((hydrated[0].p_angle - 12.5).abs() < 1e-5);
+        assert!((hydrated[0].pid_vel_p - 0.75).abs() < 1e-5);
+        assert!((hydrated[0].voltage_limit - 7.25).abs() < 1e-5);
+        assert_eq!(hydrated[0].sensor_direction, -1);
+        assert!((hydrated[1].zero_offset - 0.42).abs() < 1e-5);
+
         let spec = DynamicTransmissionSpec::<8> {
             transmission_type: 0,
             gear_ratio: 10.0,
@@ -327,6 +501,7 @@ mod tests {
         source.velocity_limit = 17.0;
         source.min_position_limit = -1.0;
         source.max_position_limit = 1.0;
+        source.zero_offset = 0.75;
         source.stall_timeout_ms = 250;
         source.calib_cmd = 5;
         source.sensor_bus_freq_hz = 400_000;
@@ -354,6 +529,7 @@ mod tests {
         assert_eq!(destination.velocity_limit, 17.0);
         assert_eq!(destination.min_position_limit, -1.0);
         assert_eq!(destination.max_position_limit, 1.0);
+        assert_eq!(destination.zero_offset, 0.75);
         assert_eq!(destination.stall_timeout_ms, 250);
         assert_eq!(destination.calib_cmd, 5);
         assert_eq!(destination.sensor_bus_freq_hz, 400_000);
@@ -379,5 +555,67 @@ mod tests {
         assert_eq!(destination.mag_y, 2.0);
         assert_eq!(destination.mag_z, 3.0);
         assert_eq!(destination.mag_norm, 4.0);
+    }
+
+    #[test]
+    fn copy_ro_from_preserves_host_rw_fields() {
+        let defaults = SharedServoDefaults::default();
+        let mut destination = SharedServoState::new_with_defaults(defaults);
+        destination.target = 5.0;
+        destination.enabled = true;
+        destination.controller_mode = 0;
+        destination.calib_cmd = 1;
+        destination.p_angle = 10.0;
+        destination.zero_offset = 1.25;
+        destination.min_position_limit = -0.5;
+        destination.max_position_limit = 0.5;
+
+        let mut source = SharedServoState::new_with_defaults(defaults);
+        source.target = 0.0;
+        source.enabled = false;
+        source.controller_mode = 2;
+        source.calib_cmd = 0;
+        source.p_angle = 1.0;
+        source.zero_offset = 9.9;
+        source.min_position_limit = -9.0;
+        source.max_position_limit = 9.0;
+        source.current_angle = 3.14;
+        source.current_velocity = -1.5;
+        source.current_ma = 250.0;
+        source.hardware_error_status = 0x10;
+        source.bus_voltage = 12.0;
+        source.temperature_c = 42.0;
+        source.status = 4;
+        source.sensor_fault_status = 2;
+        source.mag_x = 10.0;
+        source.mag_y = 20.0;
+        source.mag_z = 30.0;
+        source.mag_norm = 37.4;
+
+        destination.copy_ro_from(&source);
+
+        // Host RW fields must be preserved.
+        assert_eq!(destination.target, 5.0);
+        assert!(destination.enabled);
+        assert_eq!(destination.controller_mode, 0);
+        assert_eq!(destination.calib_cmd, 1);
+        assert_eq!(destination.p_angle, 10.0);
+        assert_eq!(destination.zero_offset, 1.25);
+        assert_eq!(destination.min_position_limit, -0.5);
+        assert_eq!(destination.max_position_limit, 0.5);
+
+        // Runner RO telemetry must be updated.
+        assert_eq!(destination.current_angle, 3.14);
+        assert_eq!(destination.current_velocity, -1.5);
+        assert_eq!(destination.current_ma, 250.0);
+        assert_eq!(destination.hardware_error_status, 0x10);
+        assert_eq!(destination.bus_voltage, 12.0);
+        assert_eq!(destination.temperature_c, 42.0);
+        assert_eq!(destination.status, 4);
+        assert_eq!(destination.sensor_fault_status, 2);
+        assert_eq!(destination.mag_x, 10.0);
+        assert_eq!(destination.mag_y, 20.0);
+        assert_eq!(destination.mag_z, 30.0);
+        assert_eq!(destination.mag_norm, 37.4);
     }
 }

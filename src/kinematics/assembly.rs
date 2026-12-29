@@ -860,4 +860,47 @@ impl<const M: usize, const S: usize> ActuatorAssembly<M, S> {
         motors[m1_idx].move_motor(cmd1, clock);
         motors[m2_idx].move_motor(cmd2, clock);
     }
+
+    /// Apply a [`KinematicsConfig`](crate::kinematics::KinematicsConfig) snapshot
+    /// to this assembly's downsample ratio, differential matrix (when `kinematics-2dof`
+    /// is enabled), and joint pair `(ja_idx, jb_idx)` PID/ADRC/transmission fields.
+    pub fn apply_kinematics_config<const LUT_N: usize>(
+        &mut self,
+        kin: &crate::kinematics::KinematicsConfig<LUT_N>,
+        ja_idx: usize,
+        jb_idx: usize,
+    ) {
+        #[cfg(feature = "kinematics-2dof")]
+        self.set_2dof_diff_matrix([
+            [kin.diff_matrix[0], kin.diff_matrix[1]],
+            [kin.diff_matrix[2], kin.diff_matrix[3]],
+        ]);
+        self.outer_downsample = (kin.outer_downsample as u32).max(1);
+        if let Some(ja) = self.joints.get_mut(ja_idx) {
+            ja.gear_ratio = kin.gear_ratio;
+            ja.backlash = kin.backlash_delta;
+            ja.pid_p = kin.outer_pid_alpha[0];
+            ja.pid_i = kin.outer_pid_alpha[1];
+            ja.pid_d = kin.outer_pid_alpha[2];
+            ja.max_vel = kin.outer_pid_alpha[3];
+            ja.outer_controller = OuterController::from_mode_byte(kin.outer_controller_alpha);
+            ja.adrc_omega_c = kin.adrc_alpha[0];
+            ja.adrc_omega_o = kin.adrc_alpha[1];
+            ja.adrc_b0 = kin.adrc_alpha[2];
+            ja.adrc_limit = kin.adrc_alpha[3];
+        }
+        if let Some(jb) = self.joints.get_mut(jb_idx) {
+            jb.gear_ratio = kin.gear_ratio;
+            jb.backlash = kin.backlash_delta;
+            jb.pid_p = kin.outer_pid_beta[0];
+            jb.pid_i = kin.outer_pid_beta[1];
+            jb.pid_d = kin.outer_pid_beta[2];
+            jb.max_vel = kin.outer_pid_beta[3];
+            jb.outer_controller = OuterController::from_mode_byte(kin.outer_controller_beta);
+            jb.adrc_omega_c = kin.adrc_beta[0];
+            jb.adrc_omega_o = kin.adrc_beta[1];
+            jb.adrc_b0 = kin.adrc_beta[2];
+            jb.adrc_limit = kin.adrc_beta[3];
+        }
+    }
 }

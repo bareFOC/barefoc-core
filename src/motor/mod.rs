@@ -25,6 +25,7 @@ pub mod enums;
 pub mod hybrid_stepper;
 pub mod observer;
 pub mod sensorless;
+pub mod sensorless_diag;
 pub mod stepper;
 
 pub use commissioning::{
@@ -45,4 +46,8 @@ pub use sensorless::{
     BemfConfig, BemfEdge, BemfFault, BemfStepEvent, BemfZeroCrossDetector, FloatingPhase,
     SensorlessConfig, SensorlessController, SensorlessMode, SensorlessOutput, SensorlessState,
     SineStartMode, UniversalSensorless,
+};
+pub use sensorless_diag::{
+    electrical_error_deg, rad_s_to_rpm, wrap_angle_pi, wrap_deg_180, CoastdownEstimator,
+    RAD_S_TO_RPM,
 };
