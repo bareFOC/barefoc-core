@@ -64,9 +64,12 @@ pub use traits::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
 pub use traits::{CsaGainControl, CsaGainError, FocPlatform, NoopWatchdog, Watchdog};
 
 pub mod sensors;
+pub use sensors::lut::{SensorLut1D, LUT_HEADER_LEN, LUT_MAGIC, LUT_VERSION};
 pub use sensors::discovery::{
-    scan_i2c_all, scan_i2c_bus, scan_i2c_range, scan_i2c_standard, DiscoveredSensor,
-    MAX_DISCOVERED_SENSORS, STANDARD_I2C_FREQUENCIES_HZ, STANDARD_SENSOR_SCAN_ADDRS,
+    scan_i2c_all, scan_i2c_all_with_health, scan_i2c_bus, scan_i2c_range,
+    scan_i2c_range_with_health, scan_i2c_standard, DiscoveredSensor, MAX_DISCOVERED_SENSORS,
+    SCAN_FLAG_LIVE, SCAN_FLAG_UNRESPONSIVE, SCAN_FLAG_ZERO_FIELD, STANDARD_I2C_FREQUENCIES_HZ,
+    STANDARD_SENSOR_SCAN_ADDRS,
 };
 pub use sensors::proxy::{
     execute_sensor_proxy, SensorProxyBackend, SensorProxyBus, SensorProxyCmd, SensorProxyRequest,

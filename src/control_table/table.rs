@@ -1999,6 +1999,24 @@ impl ControlTable {
         }
     }
 
+    /// Read the TMAG5273 CORDIC angle plane for `slot` (`0..4`): `0=XY`, `1=YZ`, `2=XZ`.
+    /// Values outside `0..=2` (including erased flash `0xFF`) safely default to `0` (`XY`).
+    pub fn sensor_angle_plane(&self, slot: usize) -> u8 {
+        barefoc_registers::reg_sensor_angle_plane(slot)
+            .map(|off| {
+                let v = self.read_u8(off);
+                if v <= 2 { v } else { 0 }
+            })
+            .unwrap_or(0)
+    }
+
+    /// Set the TMAG5273 CORDIC angle plane for `slot` (`0..4`) in EEPROM (`0=XY`, `1=YZ`, `2=XZ`).
+    pub fn set_sensor_angle_plane(&mut self, slot: usize, plane: u8) {
+        if let Some(off) = barefoc_registers::reg_sensor_angle_plane(slot) {
+            self.write_u8(off, if plane <= 2 { plane } else { 0 });
+        }
+    }
+
     /// Build a portable [`crate::traits::sensor::SensorConfig`] from the EEPROM sensor registers.
     pub fn sensor_config(&self) -> crate::traits::sensor::SensorConfig {
         crate::traits::sensor::SensorConfig {

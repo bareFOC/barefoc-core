@@ -1127,11 +1127,13 @@ use super::*;
                 sensor_type: SENSOR_TYPE_TMAG5273,
                 bus_addr_or_cs: 0x35,
                 max_freq_hz: 1_000_000,
+                health_flags: crate::SCAN_FLAG_LIVE,
             },
             crate::DiscoveredSensor {
                 sensor_type: SENSOR_TYPE_AS5600,
                 bus_addr_or_cs: 0x36,
                 max_freq_hz: 400_000,
+                health_flags: crate::SCAN_FLAG_ZERO_FIELD,
             },
         ];
         table.set_scan_results(&found);

@@ -916,6 +916,36 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
         self.freedrive_r_max.iter().filter(|&&r| r > 0.0).count() as u8
     }
 
+    /// Current polar workspace center `[alpha, beta]` (rad) during a perimeter sweep.
+    #[inline]
+    pub fn sweep_center(&self) -> [f32; 2] {
+        self.star_center
+    }
+
+    /// Live per-sector boundary radii `[f32; K]` (rad) collected so far during a perimeter sweep.
+    #[inline]
+    pub fn sweep_r_max(&self) -> &[f32; K] {
+        &self.star_r_max
+    }
+
+    /// Number of polar sectors populated so far during a perimeter sweep (`0..=K`).
+    #[inline]
+    pub fn sweep_populated_count(&self) -> u8 {
+        self.perim_visited.iter().filter(|&&v| v).count() as u8
+    }
+
+    /// Current polar workspace center `[alpha, beta]` (rad) during Freedrive tracing.
+    #[inline]
+    pub fn freedrive_center(&self) -> [f32; 2] {
+        self.freedrive_center
+    }
+
+    /// Live per-sector boundary radii `[f32; K]` (rad) collected so far during Freedrive tracing.
+    #[inline]
+    pub fn freedrive_r_max(&self) -> &[f32; K] {
+        &self.freedrive_r_max
+    }
+
     /// Initialize a non-blocking 2-DOF centroid + $K$-ray star-domain boundary scan.
     ///
     /// Call [`Self::step_star_scan`] once per control-loop tick until it returns `Ok(Some(_))`.
