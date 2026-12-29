@@ -40,4 +40,4 @@ pub mod proxy;
 
 pub use lut::SensorLut1D;
 pub use magnetic_i2c::SharedI2cDevice;
-pub use magnetic_spi::SharedSpiDevice;
+pub use magnetic_spi::{ExclusiveSpiDevice, SharedSpiDevice};

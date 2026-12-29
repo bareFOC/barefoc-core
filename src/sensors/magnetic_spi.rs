@@ -327,6 +327,62 @@ pub struct SharedSpiDevice<'a, BUS, CS> {
     cs: CS,
 }
 
+/// Exclusive SPI device wrapper asserting chip-select around each transaction
+/// with portable `DelayNs` setup/hold/release timing (~1 µs default).
+pub struct ExclusiveSpiDevice<BUS, CS, D> {
+    bus: BUS,
+    cs: CS,
+    delay: D,
+}
+
+impl<BUS: spi::SpiBus, CS: embedded_hal::digital::OutputPin, D: embedded_hal::delay::DelayNs>
+    ExclusiveSpiDevice<BUS, CS, D>
+{
+    /// Create a new exclusive SPI device and de-assert chip-select high.
+    pub fn new(bus: BUS, mut cs: CS, delay: D) -> Self {
+        let _ = cs.set_high();
+        Self { bus, cs, delay }
+    }
+
+    /// Consume the wrapper, returning `(bus, cs, delay)`.
+    pub fn release(self) -> (BUS, CS, D) {
+        (self.bus, self.cs, self.delay)
+    }
+}
+
+impl<BUS: spi::SpiBus, CS: embedded_hal::digital::OutputPin, D> spi::ErrorType
+    for ExclusiveSpiDevice<BUS, CS, D>
+{
+    type Error = BUS::Error;
+}
+
+impl<BUS: spi::SpiBus, CS: embedded_hal::digital::OutputPin, D: embedded_hal::delay::DelayNs>
+    spi::SpiDevice for ExclusiveSpiDevice<BUS, CS, D>
+{
+    fn transaction(&mut self, operations: &mut [spi::Operation<'_, u8>]) -> Result<(), Self::Error> {
+        let _ = self.cs.set_low();
+        self.delay.delay_ns(1_000); // ~1 us CS setup
+
+        let res = (|| {
+            for op in operations {
+                match op {
+                    spi::Operation::Read(buf) => self.bus.read(buf)?,
+                    spi::Operation::Write(buf) => self.bus.write(buf)?,
+                    spi::Operation::Transfer(r, w) => self.bus.transfer(r, w)?,
+                    spi::Operation::TransferInPlace(buf) => self.bus.transfer_in_place(buf)?,
+                    spi::Operation::DelayNs(ns) => self.delay.delay_ns(*ns),
+                }
+            }
+            Ok(())
+        })();
+
+        self.delay.delay_ns(1_000); // ~1 us CS hold
+        let _ = self.cs.set_high();
+        self.delay.delay_ns(1_000); // ~1 us bus release
+        res
+    }
+}
+
 impl<'a, BUS, CS> SharedSpiDevice<'a, BUS, CS>
 where
     BUS: embedded_hal::spi::SpiBus,

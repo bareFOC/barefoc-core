@@ -66,6 +66,60 @@ impl Default for SensorErrorTracker {
     }
 }
 
+/// Rate-limited, slot-staggered brownout/fault recovery trigger (~1 Hz on a
+/// 1 kHz loop, staggered by `slot_idx * 32` ticks).
+///
+/// Fires when consecutive bus errors reach [`SENSOR_RECOVER_THRESHOLD`] or
+/// when a 3D magnetic sensor reports an exact-zero field norm (typical of a
+/// brownout POR into standby where reads succeed with zero conversions).
+#[inline]
+pub const fn should_recover_sensor_slot(
+    consecutive_errors: u8,
+    mag_norm: f32,
+    loop_count: u32,
+    slot_idx: usize,
+) -> bool {
+    let fault = consecutive_errors >= SENSOR_RECOVER_THRESHOLD || mag_norm == 0.0;
+    fault && (loop_count.wrapping_add((slot_idx as u32) * 32) & 0x3FF) == 0
+}
+
+/// Tracks unwrapped 2-DOF joint angles and finite-difference velocities over
+/// wrapping microsecond timestamps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TwoDofVelocityTracker {
+    /// Latest unwrapped 2-DOF angles (rad).
+    pub angles: [f32; 2],
+    /// Latest filtered/finite-difference velocities (rad/s).
+    pub velocities: [f32; 2],
+    last_ts_us: Option<u32>,
+}
+
+impl TwoDofVelocityTracker {
+    /// Create a zeroed tracker.
+    pub const fn new() -> Self {
+        Self {
+            angles: [0.0; 2],
+            velocities: [0.0; 2],
+            last_ts_us: None,
+        }
+    }
+
+    /// Update stored angles and recompute velocities when `100 µs < dt < 0.5 s`.
+    pub fn update(&mut self, unwrapped: [f32; 2], now_us: u32) {
+        if let Some(prev_us) = self.last_ts_us {
+            let dt = now_us.wrapping_sub(prev_us) as f32 * 1e-6;
+            if dt > 1e-4 && dt < 0.5 {
+                self.velocities = [
+                    (unwrapped[0] - self.angles[0]) / dt,
+                    (unwrapped[1] - self.angles[1]) / dt,
+                ];
+            }
+        }
+        self.last_ts_us = Some(now_us);
+        self.angles = unwrapped;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +136,23 @@ mod tests {
         assert!(!t.record_err());
         t.record_ok();
         assert_eq!(t.consecutive_errors(), 0);
+    }
+
+    #[test]
+    fn test_should_recover_sensor_slot_staggers_and_gates_on_fault() {
+        assert!(!should_recover_sensor_slot(0, 12.0, 0, 0));
+        assert!(should_recover_sensor_slot(3, 12.0, 0, 0));
+        assert!(should_recover_sensor_slot(0, 0.0, 0, 0));
+        assert!(!should_recover_sensor_slot(3, 0.0, 0, 1));
+        assert!(should_recover_sensor_slot(3, 0.0, 1024 - 32, 1));
+    }
+
+    #[test]
+    fn test_two_dof_velocity_tracker_computes_rate_and_handles_wrap() {
+        let mut tr = TwoDofVelocityTracker::new();
+        tr.update([0.0, 0.0], u32::MAX - 500);
+        tr.update([0.01, -0.02], 499); // dt = 1000 µs = 1 ms
+        assert!((tr.velocities[0] - 10.0).abs() < 0.05);
+        assert!((tr.velocities[1] + 20.0).abs() < 0.05);
     }
 }

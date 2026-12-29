@@ -3,6 +3,32 @@
 //! Provides board- and driver-agnostic I²C/SPI discovery types and
 //! frequency-stepping bus scan helpers for on-demand sensor probing.
 
+pub use barefoc_registers::{
+    SCAN_FLAG_LIVE, SCAN_FLAG_MASK, SCAN_FLAG_SHIFT, SCAN_FLAG_UNRESPONSIVE, SCAN_FLAG_ZERO_FIELD,
+    SCAN_FREQ_CODE_MASK,
+};
+
+/// Returns `true` when motor `motor_idx` needs its sensor instance rebuilt
+/// because either its assigned slot changed or that slot's type/address changed.
+#[inline]
+pub fn motor_needs_sensor_rebind(
+    motor_idx: usize,
+    old_map: &[u8; 4],
+    new_map: &[u8; 4],
+    old_types: &[u8; 4],
+    new_types: &[u8; 4],
+    old_addrs: &[u8; 4],
+    new_addrs: &[u8; 4],
+) -> bool {
+    let idx = motor_idx.min(3);
+    let old_slot = old_map[idx] as usize;
+    let new_slot = new_map[idx] as usize;
+    let slot_changed = old_slot != new_slot;
+    let slot_cfg_changed =
+        new_slot < 4 && (new_types[new_slot] != old_types[new_slot] || new_addrs[new_slot] != old_addrs[new_slot]);
+    slot_changed || slot_cfg_changed
+}
+
 /// Standard probing I²C bus frequencies in Hz (50 kHz, 100 kHz, 400 kHz, 1 MHz).
 pub const STANDARD_I2C_FREQUENCIES_HZ: [u32; 4] = [50_000, 100_000, 400_000, 1_000_000];
 
@@ -27,6 +53,8 @@ pub struct DiscoveredSensor {
     pub bus_addr_or_cs: u8,
     /// Highest reliable bus frequency in Hz observed during probing.
     pub max_freq_hz: u32,
+    /// 2-bit health flag (`SCAN_FLAG_LIVE`, `SCAN_FLAG_ZERO_FIELD`, `SCAN_FLAG_UNRESPONSIVE`).
+    pub health_flags: u8,
 }
 
 impl DiscoveredSensor {
@@ -37,40 +65,43 @@ impl DiscoveredSensor {
             sensor_type: 0,
             bus_addr_or_cs: 0,
             max_freq_hz: 0,
+            health_flags: SCAN_FLAG_LIVE,
         }
     }
 
     /// Pack this record into the 3-byte compact `ControlTable` slot format
-    /// (`[sensor_type, bus_addr_or_cs, freq_code]`).
+    /// (`[sensor_type, bus_addr_or_cs, freq_and_flags]`).
     #[inline]
     pub const fn to_compact_bytes(&self) -> [u8; 3] {
         [
             self.sensor_type,
             self.bus_addr_or_cs,
-            barefoc_registers::encode_scan_freq_hz(self.max_freq_hz),
+            barefoc_registers::pack_scan_byte2(self.max_freq_hz, self.health_flags),
         ]
     }
 
     /// Unpack a 3-byte compact `ControlTable` slot record into a [`DiscoveredSensor`].
     #[inline]
     pub const fn from_compact_bytes(bytes: [u8; 3]) -> Self {
+        let (max_freq_hz, health_flags) = barefoc_registers::unpack_scan_byte2(bytes[2]);
         Self {
             sensor_type: bytes[0],
             bus_addr_or_cs: bytes[1],
-            max_freq_hz: barefoc_registers::decode_scan_freq_hz(bytes[2]),
+            max_freq_hz,
+            health_flags,
         }
     }
 
-    /// Pack this record into a 32-bit word (`[sensor_type, bus_addr_or_cs, max_freq_khz_lo, max_freq_khz_hi]`).
+    /// Pack this record into a 32-bit word (`[sensor_type, bus_addr_or_cs, khz_lo, khz_hi|flags]`).
+    ///
+    /// Bits `16..=29` hold `max_freq_khz` (14 bits, up to 16,383 kHz) and bits `30..=31` hold
+    /// `health_flags` (`SCAN_FLAG_*`).
     #[inline]
     pub const fn pack_u32(&self) -> u32 {
         let khz = self.max_freq_hz / 1000;
-        let khz_u16 = if khz > u16::MAX as u32 {
-            u16::MAX
-        } else {
-            khz as u16
-        };
-        ((khz_u16 as u32) << 16) | ((self.bus_addr_or_cs as u32) << 8) | (self.sensor_type as u32)
+        let khz_u14 = if khz > 0x3FFF { 0x3FFF } else { khz };
+        let flags = (self.health_flags as u32 & 0x03) << 30;
+        flags | (khz_u14 << 16) | ((self.bus_addr_or_cs as u32) << 8) | (self.sensor_type as u32)
     }
 
     /// Unpack a 32-bit packed scan word into a [`DiscoveredSensor`].
@@ -79,7 +110,8 @@ impl DiscoveredSensor {
         Self {
             sensor_type: (raw & 0xFF) as u8,
             bus_addr_or_cs: ((raw >> 8) & 0xFF) as u8,
-            max_freq_hz: ((raw >> 16) & 0xFFFF) * 1000,
+            max_freq_hz: ((raw >> 16) & 0x3FFF) * 1000,
+            health_flags: ((raw >> 30) & 0x03) as u8,
         }
     }
 }
@@ -91,6 +123,7 @@ fn record_discovered(
     sensor_type: u8,
     addr: u8,
     freq: u32,
+    health_flags: u8,
 ) {
     if let Some(existing) = out[..*count]
         .iter_mut()
@@ -98,12 +131,14 @@ fn record_discovered(
     {
         if freq > existing.max_freq_hz {
             existing.max_freq_hz = freq;
+            existing.health_flags = health_flags;
         }
     } else if *count < out.len() {
         out[*count] = DiscoveredSensor {
             sensor_type,
             bus_addr_or_cs: addr,
             max_freq_hz: freq,
+            health_flags,
         };
         *count += 1;
     }
@@ -132,7 +167,7 @@ where
         set_frequency(freq);
         for &addr in addresses {
             if let Some(sensor_type) = probe(i2c, addr) {
-                record_discovered(out, &mut count, sensor_type, addr, freq);
+                record_discovered(out, &mut count, sensor_type, addr, freq, SCAN_FLAG_LIVE);
             }
         }
     }
@@ -146,7 +181,7 @@ pub fn scan_i2c_range<I2C, FSetFreq, FProbe>(
     frequencies: &[u32],
     start_addr: u8,
     end_addr_inclusive: u8,
-    mut set_frequency: FSetFreq,
+    set_frequency: FSetFreq,
     mut probe: FProbe,
     out: &mut [DiscoveredSensor],
 ) -> usize
@@ -154,12 +189,38 @@ where
     FSetFreq: FnMut(u32),
     FProbe: FnMut(&mut I2C, u8) -> Option<u8>,
 {
+    scan_i2c_range_with_health(
+        i2c,
+        frequencies,
+        start_addr,
+        end_addr_inclusive,
+        set_frequency,
+        |bus, addr| probe(bus, addr).map(|ty| (ty, SCAN_FLAG_LIVE)),
+        out,
+    )
+}
+
+/// Scan an I²C bus across `frequencies` and the inclusive address range
+/// `start_addr..=end_addr_inclusive`, recording `(sensor_type, health_flags)` per sensor.
+pub fn scan_i2c_range_with_health<I2C, FSetFreq, FProbe>(
+    i2c: &mut I2C,
+    frequencies: &[u32],
+    start_addr: u8,
+    end_addr_inclusive: u8,
+    mut set_frequency: FSetFreq,
+    mut probe: FProbe,
+    out: &mut [DiscoveredSensor],
+) -> usize
+where
+    FSetFreq: FnMut(u32),
+    FProbe: FnMut(&mut I2C, u8) -> Option<(u8, u8)>,
+{
     let mut count = 0usize;
     for &freq in frequencies {
         set_frequency(freq);
         for addr in start_addr..=end_addr_inclusive {
-            if let Some(sensor_type) = probe(i2c, addr) {
-                record_discovered(out, &mut count, sensor_type, addr, freq);
+            if let Some((sensor_type, health_flags)) = probe(i2c, addr) {
+                record_discovered(out, &mut count, sensor_type, addr, freq, health_flags);
             }
         }
     }
@@ -179,6 +240,29 @@ where
     FProbe: FnMut(&mut I2C, u8) -> Option<u8>,
 {
     scan_i2c_range(
+        i2c,
+        &STANDARD_I2C_FREQUENCIES_HZ,
+        *STANDARD_SENSOR_SCAN_ADDRS.start(),
+        *STANDARD_SENSOR_SCAN_ADDRS.end(),
+        set_frequency,
+        probe,
+        out,
+    )
+}
+
+/// Scan an I²C bus across [`STANDARD_I2C_FREQUENCIES_HZ`] and [`STANDARD_SENSOR_SCAN_ADDRS`],
+/// recording `(sensor_type, health_flags)` returned by `probe`.
+pub fn scan_i2c_all_with_health<I2C, FSetFreq, FProbe>(
+    i2c: &mut I2C,
+    set_frequency: FSetFreq,
+    probe: FProbe,
+    out: &mut [DiscoveredSensor],
+) -> usize
+where
+    FSetFreq: FnMut(u32),
+    FProbe: FnMut(&mut I2C, u8) -> Option<(u8, u8)>,
+{
+    scan_i2c_range_with_health(
         i2c,
         &STANDARD_I2C_FREQUENCIES_HZ,
         *STANDARD_SENSOR_SCAN_ADDRS.start(),
@@ -260,6 +344,7 @@ mod tests {
                 sensor_type: SENSOR_TYPE_TMAG5273,
                 bus_addr_or_cs: 0x35,
                 max_freq_hz: 1_000_000,
+                health_flags: SCAN_FLAG_LIVE,
             }
         );
         assert_eq!(
@@ -268,19 +353,26 @@ mod tests {
                 sensor_type: SENSOR_TYPE_AS5600,
                 bus_addr_or_cs: 0x36,
                 max_freq_hz: 400_000,
+                health_flags: SCAN_FLAG_LIVE,
             }
         );
     }
 
     #[test]
     fn test_discovered_sensor_packing_roundtrip() {
-        let s = DiscoveredSensor {
-            sensor_type: SENSOR_TYPE_AS5600,
-            bus_addr_or_cs: 0x36,
-            max_freq_hz: 400_000,
-        };
-        assert_eq!(DiscoveredSensor::from_compact_bytes(s.to_compact_bytes()), s);
-        assert_eq!(DiscoveredSensor::unpack_u32(s.pack_u32()), s);
+        for flag in [SCAN_FLAG_LIVE, SCAN_FLAG_ZERO_FIELD, SCAN_FLAG_UNRESPONSIVE] {
+            let s = DiscoveredSensor {
+                sensor_type: SENSOR_TYPE_AS5600,
+                bus_addr_or_cs: 0x36,
+                max_freq_hz: 400_000,
+                health_flags: flag,
+            };
+            let compact = s.to_compact_bytes();
+            assert_eq!(compact[0], SENSOR_TYPE_AS5600);
+            assert_eq!(compact[1], 0x36);
+            assert_eq!(DiscoveredSensor::from_compact_bytes(compact), s);
+            assert_eq!(DiscoveredSensor::unpack_u32(s.pack_u32()), s);
+        }
     }
 
     #[test]
@@ -318,6 +410,7 @@ mod tests {
                 sensor_type: SENSOR_TYPE_TMAG5273,
                 bus_addr_or_cs: 0x22,
                 max_freq_hz: 1_000_000,
+                health_flags: SCAN_FLAG_LIVE,
             }
         );
         assert_eq!(
@@ -326,7 +419,38 @@ mod tests {
                 sensor_type: SENSOR_TYPE_TMAG5273,
                 bus_addr_or_cs: 0x78,
                 max_freq_hz: 1_000_000,
+                health_flags: SCAN_FLAG_LIVE,
             }
         );
+    }
+
+    #[test]
+    fn test_scan_i2c_all_with_health_preserves_flags() {
+        let freq_cell = core::cell::Cell::new(0u32);
+        let mut bus = MockBus {
+            current_freq: &freq_cell,
+        };
+        let mut out = [DiscoveredSensor::empty(); MAX_DISCOVERED_SENSORS];
+        let count = scan_i2c_all_with_health(
+            &mut bus,
+            |f| freq_cell.set(f),
+            |b, addr| match addr {
+                0x35 => Some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_LIVE)),
+                0x22 => Some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_ZERO_FIELD)),
+                0x78 if b.current_freq.get() <= 400_000 => {
+                    Some((SENSOR_TYPE_TMAG5273, SCAN_FLAG_UNRESPONSIVE))
+                }
+                _ => None,
+            },
+            &mut out,
+        );
+        assert_eq!(count, 3);
+        assert_eq!(out[0].bus_addr_or_cs, 0x22);
+        assert_eq!(out[0].health_flags, SCAN_FLAG_ZERO_FIELD);
+        assert_eq!(out[1].bus_addr_or_cs, 0x35);
+        assert_eq!(out[1].health_flags, SCAN_FLAG_LIVE);
+        assert_eq!(out[2].bus_addr_or_cs, 0x78);
+        assert_eq!(out[2].max_freq_hz, 400_000);
+        assert_eq!(out[2].health_flags, SCAN_FLAG_UNRESPONSIVE);
     }
 }
