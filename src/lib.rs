@@ -30,6 +30,7 @@
 // ---------------------------------------------------------------------------
 
 pub mod math;
+pub use math::{deg_to_rad, rad_to_deg, _DEG_TO_RAD, _RAD_TO_DEG};
 
 pub mod common;
 

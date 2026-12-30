@@ -158,6 +158,30 @@ pub const _PI_6: f32 = 0.52359877559_f32;
 /// Arduino-FOC.
 pub const _RPM_TO_RADS: f32 = 0.10471975512_f32;
 
+/// Conversion factor from radians to degrees (`180 / π`).
+pub const _RAD_TO_DEG: f32 = 180.0_f32 / _PI;
+
+/// Conversion factor from degrees to radians (`π / 180`).
+pub const _DEG_TO_RAD: f32 = _PI / 180.0_f32;
+
+/// Convert an angle (or angular rate) from radians to degrees.
+///
+/// BareFOC keeps **radians** in all internal math, control loops, kinematics,
+/// and wire protocols; use this helper only at human-facing boundaries.
+#[inline]
+pub fn rad_to_deg(rad: f32) -> f32 {
+    rad * _RAD_TO_DEG
+}
+
+/// Convert an angle (or angular rate) from degrees to radians.
+///
+/// BareFOC keeps **radians** in all internal math, control loops, kinematics,
+/// and wire protocols; use this helper only at human-facing boundaries.
+#[inline]
+pub fn deg_to_rad(deg: f32) -> f32 {
+    deg * _DEG_TO_RAD
+}
+
 /// Sentinel value used to mark a floating-point field as "not configured".
 ///
 /// Ports [`NOT_SET`](source/Arduino-FOC/src/common/foc_utils.h) from
@@ -1120,6 +1144,25 @@ mod tests {
             let dq = park(ab, theta);
             let r_after = sqrt(dq.d * dq.d + dq.q * dq.q);
             assert_close(r_after, r, tol);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // rad_to_deg / deg_to_rad
+    // -----------------------------------------------------------------
+    #[test]
+    fn deg_rad_known_values_and_round_trip() {
+        for &(deg, rad) in &[
+            (0.0_f32, 0.0_f32),
+            (90.0, _PI_2),
+            (180.0, _PI),
+            (-90.0, -_PI_2),
+            (360.0, _2PI),
+        ] {
+            assert_close(deg_to_rad(deg), rad, 1e-5);
+            assert_close(rad_to_deg(rad), deg, 1e-4);
+            assert_close(rad_to_deg(deg_to_rad(deg)), deg, 1e-4);
+            assert_close(deg_to_rad(rad_to_deg(rad)), rad, 1e-5);
         }
     }
 }
