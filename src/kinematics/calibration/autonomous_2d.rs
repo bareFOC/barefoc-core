@@ -495,8 +495,11 @@ pub struct Autonomous2DCalibrator<const K: usize> {
     pub progress: u8,
     pub current_ray: u8,
     pub aborted: bool,
+    #[cfg(feature = "freedrive")]
     freedrive_center: [f32; 2],
+    #[cfg(feature = "freedrive")]
     freedrive_r_max: [f32; K],
+    #[cfg(feature = "freedrive")]
     freedrive_active: bool,
     star_phase: StarPhase,
     star_j_start: [f32; 2],
@@ -572,8 +575,11 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             progress: 0,
             current_ray: 0,
             aborted: false,
+            #[cfg(feature = "freedrive")]
             freedrive_center: [0.0, 0.0],
+            #[cfg(feature = "freedrive")]
             freedrive_r_max: [0.0; K],
+            #[cfg(feature = "freedrive")]
             freedrive_active: false,
             star_phase: StarPhase::Idle,
             star_j_start: [0.0, 0.0],
@@ -649,7 +655,10 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             }
             CalibCommand::Abort => {
                 self.aborted = true;
-                self.freedrive_active = false;
+                #[cfg(feature = "freedrive")]
+                {
+                    self.freedrive_active = false;
+                }
                 self.star_phase = StarPhase::Idle;
                 self.perim_phase = PerimeterPhase::Idle;
                 self.state = CalibState::Idle;
@@ -658,7 +667,10 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             }
             CalibCommand::Reset => {
                 self.aborted = false;
-                self.freedrive_active = false;
+                #[cfg(feature = "freedrive")]
+                {
+                    self.freedrive_active = false;
+                }
                 self.star_phase = StarPhase::Idle;
                 self.perim_phase = PerimeterPhase::Idle;
                 self.state = CalibState::Idle;
@@ -907,10 +919,18 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     /// Returns `true` if Freedrive perimeter tracing is currently active.
     #[inline]
     pub fn is_freedrive_active(&self) -> bool {
-        self.freedrive_active
+        #[cfg(feature = "freedrive")]
+        {
+            self.freedrive_active
+        }
+        #[cfg(not(feature = "freedrive"))]
+        {
+            false
+        }
     }
 
     /// Number of polar sectors populated so far during Freedrive tracing (`0..=K`).
+    #[cfg(feature = "freedrive")]
     #[inline]
     pub fn freedrive_populated_count(&self) -> u8 {
         self.freedrive_r_max.iter().filter(|&&r| r > 0.0).count() as u8
@@ -935,12 +955,14 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     }
 
     /// Current polar workspace center `[alpha, beta]` (rad) during Freedrive tracing.
+    #[cfg(feature = "freedrive")]
     #[inline]
     pub fn freedrive_center(&self) -> [f32; 2] {
         self.freedrive_center
     }
 
     /// Live per-sector boundary radii `[f32; K]` (rad) collected so far during Freedrive tracing.
+    #[cfg(feature = "freedrive")]
     #[inline]
     pub fn freedrive_r_max(&self) -> &[f32; K] {
         &self.freedrive_r_max
@@ -959,7 +981,10 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             return Err(CalibrationError::InvalidLimits);
         }
         self.aborted = false;
-        self.freedrive_active = false;
+        #[cfg(feature = "freedrive")]
+        {
+            self.freedrive_active = false;
+        }
         self.state = CalibState::Running;
         self.progress = 5;
         self.current_ray = 0;
@@ -1218,7 +1243,10 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
             return Err(CalibrationError::InvalidLimits);
         }
         self.aborted = false;
-        self.freedrive_active = false;
+        #[cfg(feature = "freedrive")]
+        {
+            self.freedrive_active = false;
+        }
         self.star_phase = StarPhase::Idle;
         self.state = CalibState::Running;
         self.progress = 0;
@@ -1975,6 +2003,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     }
 
     /// Start Freedrive "Teach & Trace" perimeter recording around `center`.
+    #[cfg(feature = "freedrive")]
     pub fn start_freedrive(&mut self, center: [f32; 2]) {
         self.freedrive_center = center;
         self.freedrive_r_max = [0.0; K];
@@ -1984,6 +2013,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     }
 
     /// Record a manually backdriven joint sample `[alpha, beta]` into the polar sector table.
+    #[cfg(feature = "freedrive")]
     pub fn sample_freedrive(&mut self, joint_angles: [f32; 2]) {
         if !self.freedrive_active || K == 0 {
             return;
@@ -2006,6 +2036,7 @@ impl<const K: usize> Autonomous2DCalibrator<K> {
     }
 
     /// Finalize Freedrive "Teach & Trace" and produce [`Calib2DResult`].
+    #[cfg(feature = "freedrive")]
     pub fn finish_freedrive(
         &mut self,
         m_zero: [f32; 2],
@@ -2248,6 +2279,7 @@ mod tests {
         assert!((pose[1] - 0.2).abs() < 1e-5);
     }
 
+    #[cfg(feature = "freedrive")]
     #[test]
     fn freedrive_trace_bins_manual_perimeter() {
         let mut calib = Autonomous2DCalibrator::<8>::new(Calib2DConfig::default());

@@ -26,13 +26,17 @@ embedded-hal-mock = "0.10"
 # pulling in any hardware-specific backends. Embedded targets should disable
 # the default features and opt in to only the platform / sensor / driver
 # features they need.
-default = ["std", "kinematics", "kinematics-2dof"]
+default = ["std", "kinematics", "kinematics-2dof", "freedrive"]
 defmt = ["dep:defmt"]
 rtic = ["dep:rtic"]
 std = []
 async = ["dep:embedded-hal-async"]
 kinematics = []
 kinematics-2dof = ["kinematics"]
+# Freedrive "Teach & Trace" 2-DOF manual perimeter recording (split out of
+# `calib-2d` / `kinematics-2dof` to reclaim flash and RAM on tight MCUs like
+# STM32H503).
+freedrive = ["kinematics-2dof"]
 stm32f4 = []
 stm32g4 = []
 esp32 = []

@@ -98,9 +98,75 @@ use super::*;
         assert_eq!(restored.hardware_uid(), &uid);
         assert_eq!(restored.board_name(), "wrist_node");
         assert_eq!(restored.joint_addr(0), 5);
-        assert_eq!(restored.joint_name(0), "wrist_pitch");
         assert_eq!(restored.joint_addr(1), 6);
-        assert_eq!(restored.joint_name(1), "wrist_yaw");
+        // Full joint names are stored in a dedicated sidecar array so they never
+        // collide with EEPROM sensor/calibration registers in `eeprom_bytes()`.
+        assert_eq!(table.joint_name(0), "wrist_pitch");
+        assert_eq!(table.joint_name(1), "wrist_yaw");
+        assert_eq!(restored.joint_name(0), "");
+        assert_eq!(restored.joint_name(1), "");
+    }
+
+    #[test]
+    fn test_joint_and_board_names_do_not_overlap_sensor_or_calib_regs() {
+        let mut table = ControlTable::new();
+        // Seed every register that previously collided with REG_JOINT0..3_NAME.
+        table.write_f32(REG_CALIBRATION_VOLTAGE, 3.25);
+        table.write_u8(REG_CALIBRATION_VALID, 1);
+        table.write_u8(REG_SENSOR0_ANGLE_PLANE, 2);
+        table.write_u8(REG_SENSOR1_ANGLE_PLANE, 1);
+        table.write_u8(REG_SENSOR2_ANGLE_PLANE, 2);
+        table.write_u8(REG_SENSOR3_ANGLE_PLANE, 1);
+        table.set_sensor_bus_addr(0, 0x35);
+        table.set_sensor_bus_addr(1, 0x22);
+        table.set_sensor_bus_addr(2, 0x78);
+        table.set_sensor_bus_addr(3, 0x11);
+        table.write_f32(REG_KP_VELOCITY, 1.75);
+        table.write_u8(REG_SENSOR_READ_MODE, 1);
+        table.write_u32(REG_SENSOR_BUS_FREQ_HZ, 100_000);
+        table.write_u8(REG_SENSOR_RANGE, 1);
+        table.write_u8(REG_SENSOR_AVERAGING, 3);
+        table.write_u8(REG_SENSOR_CRC_ENABLE, 1);
+        table.write_u8(REG_SENSOR_TEMPCO, 2);
+
+        // Snapshot the entire 224-byte EEPROM before writing names.
+        let before = *table.eeprom_bytes();
+
+        // Write maximum-length names into board_name and all 4 joint slots.
+        table.set_board_name("BoardName123456");
+        for i in 0..4 {
+            table.set_joint_name(i, "0123456789ABCDE");
+        }
+
+        // Verify all 4 joint names and board name read back intact.
+        assert_eq!(table.board_name(), "BoardName123456");
+        for i in 0..4 {
+            assert_eq!(table.joint_name(i), "0123456789ABCDE");
+        }
+
+        // Verify ZERO byte in EEPROM changed outside REG_BOARD_NAME (0x11..0x20).
+        let after = *table.eeprom_bytes();
+        assert_eq!(&after[..REG_BOARD_NAME], &before[..REG_BOARD_NAME]);
+        assert_eq!(&after[REG_BOARD_NAME + 15..], &before[REG_BOARD_NAME + 15..]);
+
+        // Verify every individual sensor & control register is untouched.
+        assert_eq!(table.read_f32(REG_CALIBRATION_VOLTAGE), 3.25);
+        assert_eq!(table.read_u8(REG_CALIBRATION_VALID), 1);
+        assert_eq!(table.read_u8(REG_SENSOR0_ANGLE_PLANE), 2);
+        assert_eq!(table.read_u8(REG_SENSOR1_ANGLE_PLANE), 1);
+        assert_eq!(table.read_u8(REG_SENSOR2_ANGLE_PLANE), 2);
+        assert_eq!(table.read_u8(REG_SENSOR3_ANGLE_PLANE), 1);
+        assert_eq!(table.sensor_bus_addr(0), 0x35);
+        assert_eq!(table.sensor_bus_addr(1), 0x22);
+        assert_eq!(table.sensor_bus_addr(2), 0x78);
+        assert_eq!(table.sensor_bus_addr(3), 0x11);
+        assert_eq!(table.read_f32(REG_KP_VELOCITY), 1.75);
+        assert_eq!(table.read_u8(REG_SENSOR_READ_MODE), 1);
+        assert_eq!(table.read_u32(REG_SENSOR_BUS_FREQ_HZ), 100_000);
+        assert_eq!(table.read_u8(REG_SENSOR_RANGE), 1);
+        assert_eq!(table.read_u8(REG_SENSOR_AVERAGING), 3);
+        assert_eq!(table.read_u8(REG_SENSOR_CRC_ENABLE), 1);
+        assert_eq!(table.read_u8(REG_SENSOR_TEMPCO), 2);
     }
 
     #[test]
@@ -343,8 +409,8 @@ use super::*;
         assert_eq!(REG_CALIBRATION_VOLTAGE, 0x24);
         assert_eq!(ControlTable::CALIBRATION_VOLTAGE, 0x24);
 
-        assert_eq!(REG_CALIBRATION_VALID, 0x25);
-        assert_eq!(ControlTable::CALIBRATION_VALID, 0x25);
+        assert_eq!(REG_CALIBRATION_VALID, 0x28);
+        assert_eq!(ControlTable::CALIBRATION_VALID, 0x28);
 
         assert_eq!(REG_KP_VELOCITY, 0x48);
         assert_eq!(ControlTable::KP_VELOCITY, 0x48);
@@ -1010,7 +1076,7 @@ use super::*;
     #[test]
     fn test_sensor_bus_and_config_eeprom_persistence() {
         let mut table = ControlTable::new();
-        assert_eq!(table.sensor_bus_freq_hz(), 1_000_000);
+        assert_eq!(table.sensor_bus_freq_hz(), 400_000);
         assert_eq!(table.sensor_range(), 1);
         assert_eq!(table.sensor_averaging(), 0);
         assert!(!table.sensor_crc_enable());
@@ -1595,4 +1661,124 @@ use super::*;
         *a += 1;
         *b += 2;
         assert_eq!(arr, [12, 20, 31, 40]);
+    }
+
+    #[test]
+    fn test_aux_telemetry_block_layout_and_bursts() {
+        use crate::sensors::aux::{AuxCapability, AuxEvent, AuxSensorStatus, ImuSample, MagSample};
+
+        // Offset alignment checks (`0x2C0..0x304`).
+        assert_eq!(REG_AUX_TELEMETRY_BASE, 0x2C0);
+        assert_eq!(REG_AUX_CAPABILITY_MASK, 0x2C0);
+        assert_eq!(REG_AUX_IMU_BASE, 0x2C4);
+        assert_eq!(REG_IMU_STATUS, 0x2C4);
+        assert_eq!(REG_IMU_EVENTS, 0x2C6);
+        assert_eq!(REG_IMU_TIMESTAMP_US, 0x2C8);
+        assert_eq!(REG_IMU_SEQ, 0x2CC);
+        assert_eq!(REG_IMU_ACCEL_X, 0x2D0);
+        assert_eq!(REG_IMU_ACCEL_Y, 0x2D4);
+        assert_eq!(REG_IMU_ACCEL_Z, 0x2D8);
+        assert_eq!(REG_IMU_GYRO_X, 0x2DC);
+        assert_eq!(REG_IMU_GYRO_Y, 0x2E0);
+        assert_eq!(REG_IMU_GYRO_Z, 0x2E4);
+        assert_eq!(REG_IMU_TEMP_C, 0x2E8);
+        assert_eq!(REG_AUX_IMU_END, 0x2EC);
+        assert_eq!(AUX_IMU_TELEMETRY_LEN, 40);
+
+        assert_eq!(REG_AUX_MAG_BASE, 0x2EC);
+        assert_eq!(REG_MAG_STATUS, 0x2EC);
+        assert_eq!(REG_MAG_TIMESTAMP_US, 0x2F0);
+        assert_eq!(REG_MAG_SEQ, 0x2F4);
+        assert_eq!(REG_MAG_X, 0x2F8);
+        assert_eq!(REG_MAG_Y, 0x2FC);
+        assert_eq!(REG_MAG_Z, 0x300);
+        assert_eq!(REG_AUX_MAG_END, 0x304);
+        assert_eq!(AUX_MAG_TELEMETRY_LEN, 24);
+        assert_eq!(REG_AUX_TELEMETRY_END, 0x304);
+
+        let mut table = ControlTable::default();
+
+        // Accel-only sensor (e.g. STK8328): GYRO3 & TEMP zeroed when capability bits clear.
+        table.set_aux_capability_mask(AuxCapability::ACCEL3.bits());
+        let accel_only = ImuSample {
+            status: AuxSensorStatus::READY | AuxSensorStatus::DATA_VALID,
+            events: AuxEvent::SINGLE_TAP.bits(),
+            timestamp_us: 1000,
+            seq: 1,
+            accel_mps2: [1.0, -2.0, 9.81],
+            gyro_rads: [9.9, 8.8, 7.7],
+            temp_c: 42.5,
+        };
+        table.set_imu_sample(&accel_only);
+        assert_eq!(table.imu_gyro(), [0.0; 3]);
+        assert_eq!(table.imu_temp_c(), 0.0);
+        assert_eq!(table.imu_events(), AuxEvent::SINGLE_TAP.bits());
+
+        // W1C clears only the requested bit.
+        table.set_imu_events(AuxEvent::SINGLE_TAP.bits() | AuxEvent::DOUBLE_TAP.bits());
+        table.clear_imu_events(AuxEvent::SINGLE_TAP.bits());
+        assert_eq!(table.imu_events(), AuxEvent::DOUBLE_TAP.bits());
+
+        // Full 6-axis IMU (e.g. LSM6DSV) round-trip burst check.
+        table.set_aux_capability_mask(
+            (AuxCapability::ACCEL3 | AuxCapability::GYRO3 | AuxCapability::TEMP | AuxCapability::TAP)
+                .bits(),
+        );
+        let full_imu = ImuSample {
+            status: AuxSensorStatus::READY | AuxSensorStatus::DATA_VALID,
+            events: AuxEvent::SINGLE_TAP.bits(),
+            timestamp_us: 55_667,
+            seq: 42,
+            accel_mps2: [0.5, -1.25, 9.80665],
+            gyro_rads: [0.1, -0.2, 0.3],
+            temp_c: 31.25,
+        };
+        table.set_imu_sample(&full_imu);
+        let imu_bytes = table.aux_imu_telemetry_bytes();
+        assert_eq!(imu_bytes.len(), 40);
+        assert_eq!(
+            u16::from_le_bytes(imu_bytes[0..2].try_into().unwrap()),
+            (AuxSensorStatus::READY | AuxSensorStatus::DATA_VALID).bits()
+        );
+        assert_eq!(
+            u16::from_le_bytes(imu_bytes[2..4].try_into().unwrap()),
+            (AuxEvent::SINGLE_TAP | AuxEvent::DOUBLE_TAP).bits()
+        );
+        assert_eq!(u32::from_le_bytes(imu_bytes[4..8].try_into().unwrap()), 55_667);
+        assert_eq!(u32::from_le_bytes(imu_bytes[8..12].try_into().unwrap()), 42);
+        assert_eq!(f32::from_le_bytes(imu_bytes[12..16].try_into().unwrap()), 0.5);
+        assert_eq!(f32::from_le_bytes(imu_bytes[16..20].try_into().unwrap()), -1.25);
+        assert_eq!(f32::from_le_bytes(imu_bytes[20..24].try_into().unwrap()), 9.80665);
+        assert_eq!(f32::from_le_bytes(imu_bytes[24..28].try_into().unwrap()), 0.1);
+        assert_eq!(f32::from_le_bytes(imu_bytes[28..32].try_into().unwrap()), -0.2);
+        assert_eq!(f32::from_le_bytes(imu_bytes[32..36].try_into().unwrap()), 0.3);
+        assert_eq!(f32::from_le_bytes(imu_bytes[36..40].try_into().unwrap()), 31.25);
+
+        // 24-byte Mag burst round-trip check.
+        let mag = MagSample {
+            status: AuxSensorStatus::READY | AuxSensorStatus::DATA_VALID,
+            timestamp_us: 77_889,
+            seq: 9,
+            mag_ut: [25.0, -12.5, 40.75],
+        };
+        table.set_mag_sample(&mag);
+        let mag_bytes = table.aux_mag_telemetry_bytes();
+        assert_eq!(mag_bytes.len(), 24);
+        assert_eq!(
+            u16::from_le_bytes(mag_bytes[0..2].try_into().unwrap()),
+            (AuxSensorStatus::READY | AuxSensorStatus::DATA_VALID).bits()
+        );
+        assert_eq!(&mag_bytes[2..4], &[0, 0]);
+        assert_eq!(u32::from_le_bytes(mag_bytes[4..8].try_into().unwrap()), 77_889);
+        assert_eq!(u32::from_le_bytes(mag_bytes[8..12].try_into().unwrap()), 9);
+        assert_eq!(f32::from_le_bytes(mag_bytes[12..16].try_into().unwrap()), 25.0);
+        assert_eq!(f32::from_le_bytes(mag_bytes[16..20].try_into().unwrap()), -12.5);
+        assert_eq!(f32::from_le_bytes(mag_bytes[20..24].try_into().unwrap()), 40.75);
+
+        // Factory reset clears aux telemetry.
+        table.load_factory_defaults();
+        assert_eq!(table.aux_capability_mask(), 0);
+        assert_eq!(table.imu_seq(), 0);
+        assert_eq!(table.imu_events(), 0);
+        assert_eq!(table.mag_seq(), 0);
     }

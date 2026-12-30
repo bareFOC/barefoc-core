@@ -159,6 +159,12 @@ pub struct ControlTable {
     adrc_b0: [f32; 4],
     /// Per-joint ADRC symmetric output limit (`0` = unlimited).
     adrc_limit: [f32; 4],
+    /// Dedicated non-overlapping joint name storage (up to 15 bytes null-padded
+    /// UTF-8 per joint `0..3`). Kept out of `self.bytes[REG_JOINTn_NAME..]` so
+    /// 12..15-byte names never overwrite `REG_CALIBRATION_*`,
+    /// `REG_SENSOR*_BUS_ADDR`, `REG_SENSOR*_ANGLE_PLANE`, `REG_KP_VELOCITY`,
+    /// `REG_SENSOR_BUS_FREQ_HZ`, or `REG_SENSOR_RANGE..TEMPCO`.
+    joint_names: [[u8; 15]; 4],
     /// Raw HIL telemetry (`SampleTimestampUs`, extended `0x2A8`): MCU µs
     /// timestamp of the latest control-loop sample.
     sample_timestamp_us: u32,
@@ -175,6 +181,30 @@ pub struct ControlTable {
     phase_current_b: f32,
     /// Raw HIL telemetry (`PhaseCurrentC`, extended `0x2BC`).
     phase_current_c: f32,
+    /// Auxiliary sensor capability bitmask (`AuxCapabilityMask`, extended `0x2C0`).
+    aux_capability_mask: u32,
+    /// IMU/Accel status flags (`ImuStatus`, extended `0x2C4`).
+    imu_status: u16,
+    /// IMU/Accel latched event flags (`ImuEvents`, extended `0x2C6`, R/W1C).
+    imu_events: u16,
+    /// IMU/Accel sample timestamp in µs (`ImuTimestampUs`, extended `0x2C8`).
+    imu_timestamp_us: u32,
+    /// IMU/Accel monotonic sequence counter (`ImuSeq`, extended `0x2CC`).
+    imu_seq: u32,
+    /// IMU/Accel linear acceleration `[x, y, z]` in m/s² (`ImuAccelX/Y/Z`, `0x2D0..0x2DC`).
+    imu_accel: [f32; 3],
+    /// IMU/Accel angular velocity `[x, y, z]` in rad/s (`ImuGyroX/Y/Z`, `0x2DC..0x2E8`).
+    imu_gyro: [f32; 3],
+    /// IMU/Accel die temperature in °C (`ImuTempC`, `0x2E8`).
+    imu_temp_c: f32,
+    /// Magnetometer status flags (`MagStatus`, extended `0x2EC`).
+    mag_status: u16,
+    /// Magnetometer sample timestamp in µs (`MagTimestampUs`, extended `0x2F0`).
+    mag_timestamp_us: u32,
+    /// Magnetometer monotonic sequence counter (`MagSeq`, extended `0x2F4`).
+    mag_seq: u32,
+    /// Magnetometer flux density `[x, y, z]` in µT (`MagX/Y/Z`, `0x2F8..0x304`).
+    mag_ut: [f32; 3],
 }
 
 /// Default driver-slot state before BSP seeding: every motor type capable,
@@ -195,12 +225,25 @@ impl Default for ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            joint_names: [[0u8; 15]; 4],
             sample_timestamp_us: 0,
             sample_loop_time_us: 0,
             raw_sensor_angle: 0.0,
             phase_current_a: f32::NAN,
             phase_current_b: f32::NAN,
             phase_current_c: f32::NAN,
+            aux_capability_mask: 0,
+            imu_status: 0,
+            imu_events: 0,
+            imu_timestamp_us: 0,
+            imu_seq: 0,
+            imu_accel: [0.0; 3],
+            imu_gyro: [0.0; 3],
+            imu_temp_c: 0.0,
+            mag_status: 0,
+            mag_timestamp_us: 0,
+            mag_seq: 0,
+            mag_ut: [0.0; 3],
         };
         table.load_factory_defaults();
         table
@@ -235,12 +278,25 @@ impl ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            joint_names: [[0u8; 15]; 4],
             sample_timestamp_us: 0,
             sample_loop_time_us: 0,
             raw_sensor_angle: 0.0,
             phase_current_a: f32::NAN,
             phase_current_b: f32::NAN,
             phase_current_c: f32::NAN,
+            aux_capability_mask: 0,
+            imu_status: 0,
+            imu_events: 0,
+            imu_timestamp_us: 0,
+            imu_seq: 0,
+            imu_accel: [0.0; 3],
+            imu_gyro: [0.0; 3],
+            imu_temp_c: 0.0,
+            mag_status: 0,
+            mag_timestamp_us: 0,
+            mag_seq: 0,
+            mag_ut: [0.0; 3],
         }
     }
 
@@ -263,6 +319,7 @@ impl ControlTable {
         self.adrc_omega_o = [DEFAULT_ADRC_OMEGA_O; 4];
         self.adrc_b0 = [DEFAULT_ADRC_B0; 4];
         self.adrc_limit = [DEFAULT_ADRC_LIMIT; 4];
+        self.joint_names = [[0u8; 15]; 4];
         // Raw HIL telemetry resets with the table: unequipped phase
         // currents report NAN, the raw angle starts at 0.0 (the
         // documented no-sensor value).
@@ -272,6 +329,18 @@ impl ControlTable {
         self.phase_current_a = f32::NAN;
         self.phase_current_b = f32::NAN;
         self.phase_current_c = f32::NAN;
+        self.aux_capability_mask = 0;
+        self.imu_status = 0;
+        self.imu_events = 0;
+        self.imu_timestamp_us = 0;
+        self.imu_seq = 0;
+        self.imu_accel = [0.0; 3];
+        self.imu_gyro = [0.0; 3];
+        self.imu_temp_c = 0.0;
+        self.mag_status = 0;
+        self.mag_timestamp_us = 0;
+        self.mag_seq = 0;
+        self.mag_ut = [0.0; 3];
 
         // EEPROM Identification
         self.write_u16(REG_MODEL_NUMBER, 0x0503);
@@ -291,7 +360,7 @@ impl ControlTable {
         self.write_f32(REG_KP_VELOCITY, 0.5);
 
         // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5F)
-        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 1_000_000);
+        self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 400_000);
         self.write_u8(REG_SENSOR_RANGE, 1); // Range::High
         self.write_u8(REG_SENSOR_AVERAGING, 0); // Avg1x
         self.write_u8(REG_SENSOR_CRC_ENABLE, 0); // CRC disabled
@@ -596,31 +665,22 @@ impl ControlTable {
 
     /// Read joint name (up to 15 bytes null-padded UTF-8) for joint `index` (0..3).
     pub fn joint_name(&self, index: usize) -> &str {
-        let offset = match index {
-            0 => REG_JOINT0_NAME,
-            1 => REG_JOINT1_NAME,
-            2 => REG_JOINT2_NAME,
-            3 => REG_JOINT3_NAME,
-            _ => return "",
+        let Some(slice) = self.joint_names.get(index) else {
+            return "";
         };
-        let slice = &self.bytes[offset..offset + 15];
         let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
         core::str::from_utf8(&slice[..len]).unwrap_or("")
     }
 
     /// Set joint name (up to 15 bytes null-padded UTF-8) for joint `index` (0..3).
     pub fn set_joint_name(&mut self, index: usize, name: &str) {
-        let offset = match index {
-            0 => REG_JOINT0_NAME,
-            1 => REG_JOINT1_NAME,
-            2 => REG_JOINT2_NAME,
-            3 => REG_JOINT3_NAME,
-            _ => return,
+        let Some(dst) = self.joint_names.get_mut(index) else {
+            return;
         };
         let bytes = name.as_bytes();
-        let copy_len = bytes.len().min(15);
-        self.bytes[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
-        self.bytes[offset + copy_len..offset + 15].fill(0);
+        let copy_len = bytes.len().min(dst.len());
+        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        dst[copy_len..].fill(0);
     }
 
     // -----------------------------------------------------------------------
@@ -1982,6 +2042,203 @@ impl ControlTable {
         out[12..16].copy_from_slice(&self.phase_current_a.to_le_bytes());
         out[16..20].copy_from_slice(&self.phase_current_b.to_le_bytes());
         out[20..24].copy_from_slice(&self.phase_current_c.to_le_bytes());
+        out
+    }
+
+    // -----------------------------------------------------------------------
+    // Auxiliary sensor telemetry (extended space `0x2C0..0x304`):
+    // - `0x2C0`: `AuxCapabilityMask` (`u32`, RO)
+    // - `0x2C4..0x2EC`: 40-byte unified IMU/Accel burst
+    // - `0x2EC..0x304`: 24-byte Mag burst
+    // -----------------------------------------------------------------------
+
+    /// Equipped auxiliary sensor capability bitmask (`AuxCapabilityMask`, `0x2C0`).
+    pub fn aux_capability_mask(&self) -> u32 {
+        self.aux_capability_mask
+    }
+
+    /// Set `AuxCapabilityMask` (firmware-only; RO on the bus).
+    pub fn set_aux_capability_mask(&mut self, mask: u32) {
+        self.aux_capability_mask = mask;
+    }
+
+    /// IMU/Accel status bitmask (`ImuStatus`, `0x2C4`).
+    pub fn imu_status(&self) -> u16 {
+        self.imu_status
+    }
+
+    /// Set `ImuStatus` (firmware-only; RO on the bus).
+    pub fn set_imu_status(&mut self, status: u16) {
+        self.imu_status = status;
+    }
+
+    /// IMU/Accel latched event bitmask (`ImuEvents`, `0x2C6`, R/W1C).
+    pub fn imu_events(&self) -> u16 {
+        self.imu_events
+    }
+
+    /// Latch additional event bits into `ImuEvents` (`0x2C6`).
+    pub fn set_imu_events(&mut self, events: u16) {
+        self.imu_events = events;
+    }
+
+    /// Write-1-to-clear (`R/W1C`) bits in `ImuEvents` (`0x2C6`).
+    pub fn clear_imu_events(&mut self, clear_mask: u16) {
+        self.imu_events &= !clear_mask;
+    }
+
+    /// IMU/Accel sample timestamp in microseconds (`ImuTimestampUs`, `0x2C8`).
+    pub fn imu_timestamp_us(&self) -> u32 {
+        self.imu_timestamp_us
+    }
+
+    /// Set `ImuTimestampUs` (firmware-only; RO on the bus).
+    pub fn set_imu_timestamp_us(&mut self, timestamp_us: u32) {
+        self.imu_timestamp_us = timestamp_us;
+    }
+
+    /// IMU/Accel monotonic sequence counter (`ImuSeq`, `0x2CC`).
+    pub fn imu_seq(&self) -> u32 {
+        self.imu_seq
+    }
+
+    /// Set `ImuSeq` (firmware-only; RO on the bus).
+    pub fn set_imu_seq(&mut self, seq: u32) {
+        self.imu_seq = seq;
+    }
+
+    /// IMU/Accel linear acceleration `[x, y, z]` in m/s² (`ImuAccelX/Y/Z`, `0x2D0..0x2DC`).
+    pub fn imu_accel(&self) -> [f32; 3] {
+        self.imu_accel
+    }
+
+    /// Set `ImuAccelX/Y/Z` in m/s².
+    pub fn set_imu_accel(&mut self, accel_mps2: [f32; 3]) {
+        self.imu_accel = accel_mps2;
+    }
+
+    /// IMU/Accel angular velocity `[x, y, z]` in rad/s (`ImuGyroX/Y/Z`, `0x2DC..0x2E8`).
+    pub fn imu_gyro(&self) -> [f32; 3] {
+        self.imu_gyro
+    }
+
+    /// Set `ImuGyroX/Y/Z` in rad/s.
+    pub fn set_imu_gyro(&mut self, gyro_rads: [f32; 3]) {
+        self.imu_gyro = gyro_rads;
+    }
+
+    /// IMU/Accel die temperature in °C (`ImuTempC`, `0x2E8`).
+    pub fn imu_temp_c(&self) -> f32 {
+        self.imu_temp_c
+    }
+
+    /// Set `ImuTempC` in °C.
+    pub fn set_imu_temp_c(&mut self, temp_c: f32) {
+        self.imu_temp_c = temp_c;
+    }
+
+    /// Publish an [`crate::sensors::aux::ImuSample`] into the `0x2C4..0x2EC` block.
+    ///
+    /// Event bits are ORed into `ImuEvents` so latched tap/impact flags remain visible
+    /// until cleared via [`Self::clear_imu_events`]. When `aux_capability_mask` is non-zero,
+    /// `GYRO3` and `TEMP` fields are forced to `0.0` if their respective capability bit is clear.
+    pub fn set_imu_sample(&mut self, sample: &crate::sensors::aux::ImuSample) {
+        use crate::sensors::aux::AuxCapability;
+        self.imu_status = sample.status.bits();
+        self.imu_events |= sample.events;
+        self.imu_timestamp_us = sample.timestamp_us;
+        self.imu_seq = sample.seq;
+        self.imu_accel = sample.accel_mps2;
+
+        let cap = AuxCapability(self.aux_capability_mask);
+        if cap.is_empty() || cap.contains(AuxCapability::GYRO3) {
+            self.imu_gyro = sample.gyro_rads;
+        } else {
+            self.imu_gyro = [0.0; 3];
+        }
+        if cap.is_empty() || cap.contains(AuxCapability::TEMP) {
+            self.imu_temp_c = sample.temp_c;
+        } else {
+            self.imu_temp_c = 0.0;
+        }
+    }
+
+    /// Encode the 40-byte unified IMU/Accel telemetry burst (`0x2C4..0x2EC`, little-endian).
+    pub fn aux_imu_telemetry_bytes(&self) -> [u8; AUX_IMU_TELEMETRY_LEN] {
+        let mut out = [0u8; AUX_IMU_TELEMETRY_LEN];
+        out[0..2].copy_from_slice(&self.imu_status.to_le_bytes());
+        out[2..4].copy_from_slice(&self.imu_events.to_le_bytes());
+        out[4..8].copy_from_slice(&self.imu_timestamp_us.to_le_bytes());
+        out[8..12].copy_from_slice(&self.imu_seq.to_le_bytes());
+        out[12..16].copy_from_slice(&self.imu_accel[0].to_le_bytes());
+        out[16..20].copy_from_slice(&self.imu_accel[1].to_le_bytes());
+        out[20..24].copy_from_slice(&self.imu_accel[2].to_le_bytes());
+        out[24..28].copy_from_slice(&self.imu_gyro[0].to_le_bytes());
+        out[28..32].copy_from_slice(&self.imu_gyro[1].to_le_bytes());
+        out[32..36].copy_from_slice(&self.imu_gyro[2].to_le_bytes());
+        out[36..40].copy_from_slice(&self.imu_temp_c.to_le_bytes());
+        out
+    }
+
+    /// Magnetometer status bitmask (`MagStatus`, `0x2EC`).
+    pub fn mag_status(&self) -> u16 {
+        self.mag_status
+    }
+
+    /// Set `MagStatus` (firmware-only; RO on the bus).
+    pub fn set_mag_status(&mut self, status: u16) {
+        self.mag_status = status;
+    }
+
+    /// Magnetometer sample timestamp in microseconds (`MagTimestampUs`, `0x2F0`).
+    pub fn mag_timestamp_us(&self) -> u32 {
+        self.mag_timestamp_us
+    }
+
+    /// Set `MagTimestampUs` (firmware-only; RO on the bus).
+    pub fn set_mag_timestamp_us(&mut self, timestamp_us: u32) {
+        self.mag_timestamp_us = timestamp_us;
+    }
+
+    /// Magnetometer monotonic sequence counter (`MagSeq`, `0x2F4`).
+    pub fn mag_seq(&self) -> u32 {
+        self.mag_seq
+    }
+
+    /// Set `MagSeq` (firmware-only; RO on the bus).
+    pub fn set_mag_seq(&mut self, seq: u32) {
+        self.mag_seq = seq;
+    }
+
+    /// Magnetometer flux density `[x, y, z]` in µT (`MagX/Y/Z`, `0x2F8..0x304`).
+    pub fn mag_ut(&self) -> [f32; 3] {
+        self.mag_ut
+    }
+
+    /// Set `MagX/Y/Z` in µT.
+    pub fn set_mag_ut(&mut self, mag_ut: [f32; 3]) {
+        self.mag_ut = mag_ut;
+    }
+
+    /// Publish a [`crate::sensors::aux::MagSample`] into the `0x2EC..0x304` block.
+    pub fn set_mag_sample(&mut self, sample: &crate::sensors::aux::MagSample) {
+        self.mag_status = sample.status.bits();
+        self.mag_timestamp_us = sample.timestamp_us;
+        self.mag_seq = sample.seq;
+        self.mag_ut = sample.mag_ut;
+    }
+
+    /// Encode the 24-byte magnetometer telemetry burst (`0x2EC..0x304`, little-endian,
+    /// `0x2EE..0x2F0` reserved padding zeroed).
+    pub fn aux_mag_telemetry_bytes(&self) -> [u8; AUX_MAG_TELEMETRY_LEN] {
+        let mut out = [0u8; AUX_MAG_TELEMETRY_LEN];
+        out[0..2].copy_from_slice(&self.mag_status.to_le_bytes());
+        // bytes [2..4] reserved padding stay zero
+        out[4..8].copy_from_slice(&self.mag_timestamp_us.to_le_bytes());
+        out[8..12].copy_from_slice(&self.mag_seq.to_le_bytes());
+        out[12..16].copy_from_slice(&self.mag_ut[0].to_le_bytes());
+        out[16..20].copy_from_slice(&self.mag_ut[1].to_le_bytes());
+        out[20..24].copy_from_slice(&self.mag_ut[2].to_le_bytes());
         out
     }
 

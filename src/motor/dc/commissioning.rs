@@ -604,6 +604,7 @@ pub struct DcCalib2DRuntime {
     /// Last published populated ray count for dirty-flag gating.
     pub last_pop: usize,
     /// Per-axis motor travel envelope tracked during freedrive.
+    #[cfg(feature = "freedrive")]
     pub travel: DcFreedriveTravel,
 }
 
@@ -632,6 +633,7 @@ impl DcCalib2DRuntime {
                 },
             ],
             last_pop: 0,
+            #[cfg(feature = "freedrive")]
             travel: DcFreedriveTravel::new([0.0, 0.0]),
         }
     }
@@ -651,6 +653,7 @@ impl DcCalib2DRuntime {
     }
 
     /// Record the start of freedrive teach-and-trace recording.
+    #[cfg(feature = "freedrive")]
     pub fn start_freedrive(&mut self, ia: usize, ib: usize, init_m: [f32; 2]) {
         self.pair = Some((ia, ib));
         self.travel = DcFreedriveTravel::new(init_m);
@@ -813,6 +816,7 @@ impl DcCalib2DRuntime {
                     }
                 }
                 DcCalibCommandAction::StartFreedrive => {
+                    #[cfg(feature = "freedrive")]
                     if let Some((ia, ib)) =
                         crate::resolve_2dof_pair(env.coupling_mask, N, Some(i))
                     {
@@ -826,6 +830,11 @@ impl DcCalib2DRuntime {
                         motor_states[ib].enabled = false;
                         host.log(format_args!("2D freedrive started on ({}, {})", ia, ib));
                     } else {
+                        host.clear_all_calib_cmds();
+                        motor_states[i].calib_cmd = 0;
+                    }
+                    #[cfg(not(feature = "freedrive"))]
+                    {
                         host.clear_all_calib_cmds();
                         motor_states[i].calib_cmd = 0;
                     }
@@ -844,6 +853,7 @@ impl DcCalib2DRuntime {
                     host.log(format_args!("2D calibration aborted"));
                 }
                 DcCalibCommandAction::FinishFreedrive => {
+                    #[cfg(feature = "freedrive")]
                     if let Some((ia, ib)) = self.finish() {
                         let travel = self.travel.travel();
                         let m_zero = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
@@ -855,6 +865,10 @@ impl DcCalib2DRuntime {
                         }
                         motor_states[i].calib_cmd = 0;
                         host.log(format_args!("2D freedrive saved"));
+                    }
+                    #[cfg(not(feature = "freedrive"))]
+                    {
+                        motor_states[i].calib_cmd = 0;
                     }
                 }
                 DcCalibCommandAction::None => {}
@@ -1037,6 +1051,7 @@ impl DcCalib2DRuntime {
             }
             true
         } else if calib2d.is_freedrive_active() {
+            #[cfg(feature = "freedrive")]
             if let Some((ia, ib)) = self.pair {
                 let ma = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                 self.travel.observe(ma);
@@ -1064,7 +1079,14 @@ impl DcCalib2DRuntime {
                     }
                 }
             }
-            true
+            #[cfg(feature = "freedrive")]
+            {
+                true
+            }
+            #[cfg(not(feature = "freedrive"))]
+            {
+                false
+            }
         } else {
             false
         }
@@ -1097,7 +1119,7 @@ pub trait DcCalib2DHost<const LUT_N: usize> {
     /// Publish that a perimeter sweep started on `(ia, ib)`.
     fn on_sweep_started(&mut self, ia: usize, ib: usize);
     /// Publish that freedrive recording started on `(ia, ib)` centered at `center`.
-    fn on_freedrive_started(&mut self, ia: usize, ib: usize, center: [f32; 2]);
+    fn on_freedrive_started(&mut self, _ia: usize, _ib: usize, _center: [f32; 2]) {}
     /// Publish progress and optional updated boundary rays for sweep/freedrive.
     fn on_rays_progress(&mut self, progress: u8, rays: Option<([f32; 2], &[f32; LUT_N])>);
     /// Publish that an aborted pair's progress/enables/commands were cleared.
@@ -1753,10 +1775,13 @@ mod tests {
         assert_eq!(rt.finish(), Some((0, 1)));
         assert!(!rt.use_joint_sensor);
 
-        rt.start_freedrive(1, 2, [0.5, -0.5]);
-        rt.travel.observe([1.5, 0.25]);
-        assert_eq!(rt.travel.travel(), [1.0, 0.75]);
-        assert_eq!(rt.finish(), Some((1, 2)));
+        #[cfg(feature = "freedrive")]
+        {
+            rt.start_freedrive(1, 2, [0.5, -0.5]);
+            rt.travel.observe([1.5, 0.25]);
+            assert_eq!(rt.travel.travel(), [1.0, 0.75]);
+            assert_eq!(rt.finish(), Some((1, 2)));
+        }
     }
 
     #[test]
@@ -1985,7 +2010,7 @@ mod tests {
         assert_eq!(calib2d.config.stall_confirm_samples, 150);
     }
 
-    #[cfg(feature = "kinematics-2dof")]
+    #[cfg(all(feature = "kinematics-2dof", feature = "freedrive"))]
     #[test]
     fn handle_commands_freedrive_lifecycle_and_non_pair_forwarding() {
         use crate::kinematics::calibration::Calib2DConfig;
