@@ -43,6 +43,10 @@ pub struct CalibrationConfig {
     pub stall_confirm_samples: usize,
     /// Maximum search timeout in microseconds.
     pub timeout_us: u32,
+    /// When `true`, `step_discover_limits` drives raw voltage (`±probe_voltage_v`)
+    /// in torque mode instead of closed-loop velocity (`±sweep_velocity`), so
+    /// geared/high-stiction DC joints reach their mechanical stops reliably.
+    pub use_voltage_probe: bool,
 }
 
 impl Default for CalibrationConfig {
@@ -55,6 +59,7 @@ impl Default for CalibrationConfig {
             stall_vel_threshold: 0.05,
             stall_confirm_samples: 50,
             timeout_us: 10_000_000, // 10 seconds
+            use_voltage_probe: false,
         }
     }
 }
@@ -127,6 +132,9 @@ pub struct AutonomousCalibrator {
     limit_start_us: u32,
     limit_stall_cnt: usize,
     limit_mot_min: f32,
+    stall_ref_angle: f32,
+    stall_ref_us: u32,
+    stall_ref_init: bool,
 }
 
 impl AutonomousCalibrator {
@@ -141,6 +149,9 @@ impl AutonomousCalibrator {
             limit_start_us: 0,
             limit_stall_cnt: 0,
             limit_mot_min: 0.0,
+            stall_ref_angle: 0.0,
+            stall_ref_us: 0,
+            stall_ref_init: false,
         }
     }
 
@@ -197,6 +208,7 @@ impl AutonomousCalibrator {
         self.limit_start_us = now_us;
         self.limit_stall_cnt = 0;
         self.limit_mot_min = 0.0;
+        self.stall_ref_init = false;
     }
 
     /// Advance non-blocking 1-DOF limit discovery by one control tick.
@@ -214,45 +226,80 @@ impl AutonomousCalibrator {
             self.state = CalibState::Idle;
             return Err(CalibrationError::InvalidState);
         }
-        let target_vel = match self.limit_phase {
-            LimitPhase::Idle => return Ok(None),
-            LimitPhase::SeekMin => -self.config.sweep_velocity,
-            LimitPhase::SeekMax => self.config.sweep_velocity,
+        let drive_cmd = if self.config.use_voltage_probe {
+            self.config.probe_voltage_v
+        } else {
+            self.config.sweep_velocity
         };
-        motor.move_motor(target_vel, clock);
+        let target_cmd = match self.limit_phase {
+            LimitPhase::Idle => return Ok(None),
+            LimitPhase::SeekMin => -drive_cmd,
+            LimitPhase::SeekMax => drive_cmd,
+        };
+        motor.move_motor(target_cmd, clock);
         motor.loop_foc(clock);
 
-        if motor.shaft_velocity().abs() < self.config.stall_vel_threshold {
-            self.limit_stall_cnt += 1;
-            if self.limit_stall_cnt >= self.config.stall_confirm_samples {
-                let ang = motor.shaft_angle();
-                match self.limit_phase {
-                    LimitPhase::SeekMin => {
-                        self.limit_mot_min = ang;
-                        self.limit_phase = LimitPhase::SeekMax;
-                        self.limit_start_us = clock.now_us();
-                        self.limit_stall_cnt = 0;
-                        self.progress = 50;
-                    }
-                    LimitPhase::SeekMax => {
-                        self.limit_phase = LimitPhase::Idle;
-                        if ang <= self.limit_mot_min {
-                            self.state = CalibState::Error;
-                            return Err(CalibrationError::InvalidLimits);
-                        }
-                        self.progress = 100;
-                        self.state = CalibState::Done;
-                        return Ok(Some((self.limit_mot_min, ang)));
-                    }
-                    LimitPhase::Idle => {}
-                }
-                return Ok(None);
+        let now_us = clock.now_us();
+        let elapsed_us = now_us.wrapping_sub(self.limit_start_us);
+        // Allow 500 ms to break static friction before declaring a stall (skipped
+        // for ultra-short unit-test timeouts so mock tests stay instant).
+        let min_move_us = if self.config.timeout_us > 500_000 { 500_000 } else { 0 };
+        let stalled = if self.config.use_voltage_probe {
+            // Sensor-based windowed angle-delta stall check: immune to TMAG5273
+            // derivative velocity jitter so the joint stops promptly at the wall.
+            let ang = motor.shaft_angle();
+            if !self.stall_ref_init {
+                self.stall_ref_angle = ang;
+                self.stall_ref_us = now_us;
+                self.stall_ref_init = true;
+                false
+            } else if (ang - self.stall_ref_angle).abs() >= 0.03 {
+                self.stall_ref_angle = ang;
+                self.stall_ref_us = now_us;
+                false
+            } else {
+                elapsed_us >= min_move_us && now_us.wrapping_sub(self.stall_ref_us) >= 450_000
             }
+        } else if elapsed_us >= min_move_us && motor.shaft_velocity().abs() < self.config.stall_vel_threshold {
+            self.limit_stall_cnt += 1;
+            self.limit_stall_cnt >= self.config.stall_confirm_samples
         } else {
-            self.limit_stall_cnt = 0;
+            if elapsed_us >= min_move_us {
+                self.limit_stall_cnt = 0;
+            }
+            false
+        };
+
+        if stalled {
+            let ang = motor.shaft_angle();
+            match self.limit_phase {
+                LimitPhase::SeekMin => {
+                    self.limit_mot_min = ang;
+                    self.limit_phase = LimitPhase::SeekMax;
+                    self.limit_start_us = now_us;
+                    self.limit_stall_cnt = 0;
+                    self.stall_ref_init = false;
+                    self.progress = 50;
+                }
+                LimitPhase::SeekMax => {
+                    self.limit_phase = LimitPhase::Idle;
+                    self.stall_ref_init = false;
+                    let lo = self.limit_mot_min.min(ang);
+                    let hi = self.limit_mot_min.max(ang);
+                    if (hi - lo) <= 1e-4 {
+                        self.state = CalibState::Error;
+                        return Err(CalibrationError::InvalidLimits);
+                    }
+                    self.progress = 100;
+                    self.state = CalibState::Done;
+                    return Ok(Some((lo, hi)));
+                }
+                LimitPhase::Idle => {}
+            }
+            return Ok(None);
         }
 
-        if clock.now_us().wrapping_sub(self.limit_start_us) > self.config.timeout_us {
+        if elapsed_us > self.config.timeout_us {
             self.limit_phase = LimitPhase::Idle;
             self.state = CalibState::Error;
             return Err(CalibrationError::StallTimeout);

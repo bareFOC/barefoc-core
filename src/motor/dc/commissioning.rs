@@ -1247,19 +1247,37 @@ where
         );
         calibrator.config.probe_current_a = plan.probe_current_a;
         calibrator.config.probe_voltage_v = plan.probe_voltage_v;
-        calibrator.config.probe_limit = plan.probe_limit;
+        calibrator.config.use_voltage_probe = !has_current_sense;
+        calibrator.config.probe_limit = if !has_current_sense {
+            plan.probe_voltage_v
+        } else {
+            plan.probe_limit
+        };
         let saved = enter_calibration_probe(
             motor,
             state.controller_mode,
             has_current_sense,
-            DcProbeLimits::new(plan.probe_limit, plan.probe_voltage_v, calib_max_current_a),
+            DcProbeLimits::new(
+                calibrator.config.probe_limit,
+                plan.probe_voltage_v,
+                calib_max_current_a,
+            ),
         );
+        if !has_current_sense {
+            motor.controller = MotionControlType::torque;
+            state.controller_mode = MotionControlType::torque as u8;
+            // Match the proven 2-DOF DC preset so TMAG5273 angle quantization
+            // noise doesn't prevent stall confirmation at a hard stop.
+            calibrator.config.stall_vel_threshold = 0.35;
+            calibrator.config.stall_confirm_samples = 120;
+        } else {
+            state.controller_mode = MotionControlType::velocity as u8;
+        }
         *saved_mode = Some(saved);
         calibrator.start_discover_limits(clock.now_us());
         host.on_started(idx);
         state.calib_cmd = 0;
         state.enabled = true;
-        state.controller_mode = MotionControlType::velocity as u8;
         host.request_rw_sync();
         true
     } else if (state.calib_cmd == 2 || state.calib_cmd == 8) && calibrator.is_discovering_limits() {
@@ -2340,9 +2358,10 @@ mod tests {
         assert_eq!(host.rw_syncs, 1);
         assert_eq!(state.calib_cmd, 0);
         assert!(state.enabled);
-        assert_eq!(state.controller_mode, MotionControlType::velocity as u8);
+        assert_eq!(state.controller_mode, MotionControlType::torque as u8);
+        assert!(cal.config.use_voltage_probe);
         assert_eq!(cal.config.probe_voltage_v, 4.8);
-        assert!((cal.config.probe_limit - 3.84).abs() < 1e-6);
+        assert!((cal.config.probe_limit - 4.8).abs() < 1e-6);
 
         // No-op when idle cmd.
         assert!(!handle_1dof_calib_commands(
