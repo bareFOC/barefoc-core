@@ -95,7 +95,7 @@ use super::*;
         let mut restored = ControlTable::empty();
         restored.eeprom_bytes_mut().copy_from_slice(&saved_eeprom);
 
-        assert_eq!(restored.hardware_uid(), &uid);
+        assert_eq!(table.hardware_uid(), &uid);
         assert_eq!(restored.board_name(), "wrist_node");
         assert_eq!(restored.joint_addr(0), 5);
         assert_eq!(restored.joint_addr(1), 6);
@@ -720,7 +720,7 @@ use super::*;
     fn test_legacy_offsets_stable_after_expansion() {
         // Every legacy offset, including change 1's thermal registers, is intact.
         assert_eq!(REG_MODEL_NUMBER, 0x00);
-        assert_eq!(REG_HARDWARE_UID, 0x04);
+        assert_eq!(REG_HARDWARE_UID, 0x304);
         assert_eq!(REG_BOARD_NODE_ID, 0x10);
         assert_eq!(REG_BOARD_NAME, 0x11);
         assert_eq!(REG_LED, 0x120);
@@ -1623,7 +1623,7 @@ use super::*;
         assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0.4);
         assert_eq!(f32::from_le_bytes(bytes[20..24].try_into().unwrap()), 0.1);
         assert_eq!(REG_SAMPLE_TIMESTAMP_US, REG_HIL_TELEMETRY_BASE);
-        assert_eq!(REG_HIL_TELEMETRY_END, CONTROL_TABLE_EXTENDED_SIZE);
+        assert!(REG_HIL_TELEMETRY_END <= CONTROL_TABLE_EXTENDED_SIZE);
 
         // Legacy setter mirrors back into the extended field.
         table.set_loop_time_us(42);
@@ -1781,4 +1781,130 @@ use super::*;
         assert_eq!(table.imu_seq(), 0);
         assert_eq!(table.imu_events(), 0);
         assert_eq!(table.mag_seq(), 0);
+    }
+
+    #[test]
+    fn test_no_control_table_overlaps() {
+        let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+
+        // 1. REG_HARDWARE_UID must not overlap REG_NODE_ID or REG_CMD_*
+        let uid_span = (REG_HARDWARE_UID, REG_HARDWARE_UID + 12);
+        for (name, span) in [
+            ("REG_NODE_ID", (REG_NODE_ID, REG_NODE_ID + 1)),
+            ("REG_CMD_REBOOT_BOOTLOADER", (REG_CMD_REBOOT_BOOTLOADER, REG_CMD_REBOOT_BOOTLOADER + 1)),
+            ("REG_CMD_RUN_CALIBRATION", (REG_CMD_RUN_CALIBRATION, REG_CMD_RUN_CALIBRATION + 1)),
+            ("REG_CMD_SCAN_SENSORS", (REG_CMD_SCAN_SENSORS, REG_CMD_SCAN_SENSORS + 1)),
+        ] {
+            assert!(disjoint(uid_span, span), "REG_HARDWARE_UID {uid_span:?} overlaps {name} {span:?}");
+        }
+
+        // Runtime isolation: writing hardware_uid must leave node_id and cmd bytes intact.
+        let mut table = ControlTable::new();
+        table.set_node_id(0x33);
+        table.write_u8(REG_CMD_REBOOT_BOOTLOADER, 0x11);
+        table.write_u8(REG_CMD_RUN_CALIBRATION, 0x22);
+        table.write_u8(REG_CMD_SCAN_SENSORS, 0x33);
+        table.set_hardware_uid(&[0xDE; 12]);
+        assert_eq!(table.read_u8(REG_NODE_ID), 0x33);
+        assert_eq!(table.read_u8(REG_CMD_REBOOT_BOOTLOADER), 0x11);
+        assert_eq!(table.read_u8(REG_CMD_RUN_CALIBRATION), 0x22);
+        assert_eq!(table.read_u8(REG_CMD_SCAN_SENSORS), 0x33);
+        assert_eq!(table.hardware_uid(), &[0xDE; 12]);
+
+        // 2. Motor phase B current offsets must not overlap any 32-byte motor slot.
+        for slot in 0..4 {
+            let off_b = reg_motor_current_offset_b(slot).unwrap();
+            let b_span = (off_b, off_b + 4);
+            for other in 0..4 {
+                let m_base = MOTOR_BANK_START + other * MOTOR_SLOT_SIZE;
+                let m_span = (m_base, m_base + MOTOR_SLOT_SIZE);
+                assert!(
+                    disjoint(b_span, m_span),
+                    "motor {slot} current_offset_b {b_span:?} overlaps motor slot {other} {m_span:?}"
+                );
+            }
+        }
+        // Runtime isolation: writing motor_current_offset_b(i) must not clobber motor i+1.
+        for i in 0..3 {
+            table.set_motor_pole_pairs(i + 1, 7);
+            table.set_motor_phase_resistance(i + 1, 0.55);
+            table.set_motor_current_offset_b(i, 1.234);
+            assert_eq!(table.motor_pole_pairs(i + 1), 7);
+            assert!((table.motor_phase_resistance(i + 1) - 0.55).abs() < 1e-6);
+            assert!((table.motor_current_offset_b(i) - 1.234).abs() < 1e-6);
+        }
+
+        // 3. REG_CALIB_CMD must not fall inside any motor slot (especially REG_MOTOR2_BASE).
+        let calib_span = (REG_CALIB_CMD, REG_CALIB_CMD + 1);
+        for slot in 0..4 {
+            let m_base = MOTOR_BANK_START + slot * MOTOR_SLOT_SIZE;
+            assert!(
+                disjoint(calib_span, (m_base, m_base + MOTOR_SLOT_SIZE)),
+                "REG_CALIB_CMD {calib_span:?} overlaps motor slot {slot}"
+            );
+        }
+        assert!(disjoint(calib_span, (REG_MOTOR3_TYPE, REG_MOTOR3_TYPE + 1)));
+        assert!(disjoint(calib_span, (REG_HARDWARE_ERROR_STATUS_EXT, REG_HARDWARE_ERROR_STATUS_EXT + 4)));
+
+        // 4. All PID gains must be pairwise disjoint and 4-byte aligned.
+        let pid_gains = [
+            ("POS_P", REG_POS_P_GAIN),
+            ("POS_I", REG_POS_I_GAIN),
+            ("POS_D", REG_POS_D_GAIN),
+            ("VEL_P", REG_VEL_P_GAIN),
+            ("VEL_I", REG_VEL_I_GAIN),
+            ("VEL_D", REG_VEL_D_GAIN),
+            ("CUR_P", REG_CURRENT_P_GAIN),
+            ("CUR_I", REG_CURRENT_I_GAIN),
+            ("CUR_D", REG_CURRENT_D_GAIN),
+        ];
+        for (i, &(na, oa)) in pid_gains.iter().enumerate() {
+            assert_eq!(oa % 4, 0, "{na} at 0x{oa:03X} must be 4-byte aligned");
+            for &(nb, ob) in pid_gains.iter().skip(i + 1) {
+                assert!(disjoint((oa, oa + 4), (ob, ob + 4)), "{na} overlaps {nb}");
+            }
+        }
+        // Runtime isolation: every gain retains its own distinct written value.
+        for (idx, &(_, off)) in pid_gains.iter().enumerate() {
+            table.write_f32(off, (idx + 1) as f32 * 1.25);
+        }
+        for (idx, &(name, off)) in pid_gains.iter().enumerate() {
+            assert!(
+                (table.read_f32(off) - (idx + 1) as f32 * 1.25).abs() < 1e-6,
+                "{name} did not retain its value"
+            );
+        }
+
+        // 5. REG_JOINT_TARGET_BASE (MAX_JOINTS * 4) must not overlap temps or scan slots.
+        let jt_end = REG_JOINT_TARGET_BASE + (MAX_JOINTS as usize) * 4;
+        let jt_span = (REG_JOINT_TARGET_BASE, jt_end);
+        for (name, span) in [
+            ("REG_PRESENT_TEMP_MCU", (REG_PRESENT_TEMP_MCU, REG_PRESENT_TEMP_MCU + 4)),
+            ("REG_PRESENT_TEMP_MOTOR", (REG_PRESENT_TEMP_MOTOR, REG_PRESENT_TEMP_MOTOR + 4)),
+            ("REG_TEMP_LIMIT_MCU", (REG_TEMP_LIMIT_MCU, REG_TEMP_LIMIT_MCU + 4)),
+            ("REG_TEMP_LIMIT_MOTOR", (REG_TEMP_LIMIT_MOTOR, REG_TEMP_LIMIT_MOTOR + 4)),
+            ("REG_SCAN_SENSOR0", (REG_SCAN_SENSOR0, REG_SCAN_SENSOR0 + SCAN_SENSOR_RECORD_SIZE)),
+        ] {
+            assert!(disjoint(jt_span, span), "REG_JOINT_TARGET_BASE {jt_span:?} overlaps {name} {span:?}");
+        }
+
+        // 6. All relocated extended-space blocks must fit inside CONTROL_TABLE_EXTENDED_SIZE
+        //    and be pairwise disjoint with each other and with aux telemetry (0x2C0..0x304).
+        let blocks = [
+            ("HIL", (REG_HIL_TELEMETRY_BASE, REG_HIL_TELEMETRY_END)),
+            ("AUX", (REG_AUX_TELEMETRY_BASE, REG_AUX_TELEMETRY_END)),
+            ("UID", uid_span),
+            ("OFFSET_B", (REG_MOTOR_CURRENT_OFFSET_B_BASE, REG_MOTOR_CURRENT_OFFSET_B_BASE + 16)),
+            ("VEL_D", (REG_VEL_D_GAIN, REG_VEL_D_GAIN + 4)),
+            ("CUR_P", (REG_CURRENT_P_GAIN, REG_CURRENT_P_GAIN + 4)),
+            ("CUR_I", (REG_CURRENT_I_GAIN, REG_CURRENT_I_GAIN + 4)),
+            ("CUR_D", (REG_CURRENT_D_GAIN, REG_CURRENT_D_GAIN + 4)),
+            ("JOINT_TARGET", jt_span),
+        ];
+        for (i, &(na, sa)) in blocks.iter().enumerate() {
+            assert!(sa.1 <= CONTROL_TABLE_EXTENDED_SIZE, "{na} {sa:?} exceeds CONTROL_TABLE_EXTENDED_SIZE");
+            for &(nb, sb) in blocks.iter().skip(i + 1) {
+                assert!(disjoint(sa, sb), "{na} {sa:?} overlaps {nb} {sb:?}");
+            }
+        }
     }

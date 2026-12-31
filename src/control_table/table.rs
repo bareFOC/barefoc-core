@@ -159,6 +159,22 @@ pub struct ControlTable {
     adrc_b0: [f32; 4],
     /// Per-joint ADRC symmetric output limit (`0` = unlimited).
     adrc_limit: [f32; 4],
+    /// Dedicated non-overlapping hardware silicon UID storage (12 bytes, RO).
+    /// Kept out of `self.bytes[0x04..0x10]` so it never collides with
+    /// `REG_NODE_ID` (`0x06`) or `REG_CMD_*` (`0x0B..=0x0D`).
+    hardware_uid: [u8; 12],
+    /// Dedicated non-overlapping per-motor phase B current offsets (4 × f32,
+    /// extended `0x310..0x320`). Kept out of the full 32-byte motor slot so
+    /// writing motor `i`'s offset B never overwrites motor `i+1`.
+    motor_current_offset_b: [f32; 4],
+    /// Velocity loop derivative gain (`REG_VEL_D_GAIN`, extended `0x320`).
+    vel_d_gain: f32,
+    /// Current loop proportional gain (`REG_CURRENT_P_GAIN`, extended `0x324`).
+    current_p_gain: f32,
+    /// Current loop integral gain (`REG_CURRENT_I_GAIN`, extended `0x328`).
+    current_i_gain: f32,
+    /// Current loop derivative gain (`REG_CURRENT_D_GAIN`, extended `0x32C`).
+    current_d_gain: f32,
     /// Dedicated non-overlapping joint name storage (up to 15 bytes null-padded
     /// UTF-8 per joint `0..3`). Kept out of `self.bytes[REG_JOINTn_NAME..]` so
     /// 12..15-byte names never overwrite `REG_CALIBRATION_*`,
@@ -225,6 +241,12 @@ impl Default for ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            hardware_uid: [0u8; 12],
+            motor_current_offset_b: [0.0; 4],
+            vel_d_gain: 0.0,
+            current_p_gain: 0.0,
+            current_i_gain: 0.0,
+            current_d_gain: 0.0,
             joint_names: [[0u8; 15]; 4],
             sample_timestamp_us: 0,
             sample_loop_time_us: 0,
@@ -261,7 +283,7 @@ impl ControlTable {
     pub const CMD_SCAN_SENSORS: usize = REG_CMD_SCAN_SENSORS;
     /// Register offset for calibration voltage safe clamp (`0x24`).
     pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
-    /// Register offset for calibration validity status flag (`0x25`).
+    /// Register offset for calibration validity status flag (`0x28`).
     pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
     /// Register offset for velocity loop proportional gain Kp (`0x48`).
     pub const KP_VELOCITY: usize = REG_KP_VELOCITY;
@@ -278,6 +300,12 @@ impl ControlTable {
             adrc_omega_o: [0.0; 4],
             adrc_b0: [0.0; 4],
             adrc_limit: [0.0; 4],
+            hardware_uid: [0u8; 12],
+            motor_current_offset_b: [0.0; 4],
+            vel_d_gain: 0.0,
+            current_p_gain: 0.0,
+            current_i_gain: 0.0,
+            current_d_gain: 0.0,
             joint_names: [[0u8; 15]; 4],
             sample_timestamp_us: 0,
             sample_loop_time_us: 0,
@@ -319,6 +347,12 @@ impl ControlTable {
         self.adrc_omega_o = [DEFAULT_ADRC_OMEGA_O; 4];
         self.adrc_b0 = [DEFAULT_ADRC_B0; 4];
         self.adrc_limit = [DEFAULT_ADRC_LIMIT; 4];
+        self.hardware_uid = [0u8; 12];
+        self.motor_current_offset_b = [0.0; 4];
+        self.vel_d_gain = 0.0;
+        self.current_p_gain = 0.0;
+        self.current_i_gain = 0.0;
+        self.current_d_gain = 0.0;
         self.joint_names = [[0u8; 15]; 4];
         // Raw HIL telemetry resets with the table: unequipped phase
         // currents report NAN, the raw angle starts at 0.0 (the
@@ -525,6 +559,17 @@ impl ControlTable {
     }
 
     pub fn read_f32(&self, offset: usize) -> f32 {
+        match offset {
+            REG_VEL_D_GAIN => return self.vel_d_gain,
+            REG_CURRENT_P_GAIN => return self.current_p_gain,
+            REG_CURRENT_I_GAIN => return self.current_i_gain,
+            REG_CURRENT_D_GAIN => return self.current_d_gain,
+            REG_MOTOR0_CURRENT_OFFSET_B => return self.motor_current_offset_b[0],
+            REG_MOTOR1_CURRENT_OFFSET_B => return self.motor_current_offset_b[1],
+            REG_MOTOR2_CURRENT_OFFSET_B => return self.motor_current_offset_b[2],
+            REG_MOTOR3_CURRENT_OFFSET_B => return self.motor_current_offset_b[3],
+            _ => {}
+        }
         if offset + 4 <= CONTROL_TABLE_SIZE {
             f32::from_le_bytes([
                 self.bytes[offset],
@@ -538,6 +583,41 @@ impl ControlTable {
     }
 
     pub fn write_f32(&mut self, offset: usize, val: f32) {
+        match offset {
+            REG_VEL_D_GAIN => {
+                self.vel_d_gain = val;
+                return;
+            }
+            REG_CURRENT_P_GAIN => {
+                self.current_p_gain = val;
+                return;
+            }
+            REG_CURRENT_I_GAIN => {
+                self.current_i_gain = val;
+                return;
+            }
+            REG_CURRENT_D_GAIN => {
+                self.current_d_gain = val;
+                return;
+            }
+            REG_MOTOR0_CURRENT_OFFSET_B => {
+                self.motor_current_offset_b[0] = val;
+                return;
+            }
+            REG_MOTOR1_CURRENT_OFFSET_B => {
+                self.motor_current_offset_b[1] = val;
+                return;
+            }
+            REG_MOTOR2_CURRENT_OFFSET_B => {
+                self.motor_current_offset_b[2] = val;
+                return;
+            }
+            REG_MOTOR3_CURRENT_OFFSET_B => {
+                self.motor_current_offset_b[3] = val;
+                return;
+            }
+            _ => {}
+        }
         if offset + 4 <= CONTROL_TABLE_SIZE {
             let b = val.to_le_bytes();
             self.bytes[offset..offset + 4].copy_from_slice(&b);
@@ -599,13 +679,12 @@ impl ControlTable {
     // Typed field getters and setters
     /// Read hardware silicon UID (12 bytes, RO).
     pub fn hardware_uid(&self) -> &[u8; 12] {
-        let slice = &self.bytes[REG_HARDWARE_UID..REG_HARDWARE_UID + 12];
-        slice.try_into().unwrap()
+        &self.hardware_uid
     }
 
     /// Set hardware silicon UID (12 bytes).
     pub fn set_hardware_uid(&mut self, uid: &[u8; 12]) {
-        self.bytes[REG_HARDWARE_UID..REG_HARDWARE_UID + 12].copy_from_slice(uid);
+        self.hardware_uid.copy_from_slice(uid);
     }
 
     /// Read user-configurable board name (up to 15 bytes null-padded UTF-8).
@@ -852,16 +931,13 @@ impl ControlTable {
 
     /// Read motor phase B current sense offset (f32, A) for motor `index` (0..3).
     pub fn motor_current_offset_b(&self, index: usize) -> f32 {
-        match Self::motor_base(index) {
-            Some(base) => self.read_f32(base + REG_MOTORx_CURRENT_OFFSET_B),
-            None => 0.0,
-        }
+        self.motor_current_offset_b.get(index).copied().unwrap_or(0.0)
     }
 
     /// Set motor phase B current sense offset (f32, A) for motor `index` (0..3).
     pub fn set_motor_current_offset_b(&mut self, index: usize, val: f32) {
-        if let Some(base) = Self::motor_base(index) {
-            self.write_f32(base + REG_MOTORx_CURRENT_OFFSET_B, val);
+        if let Some(slot) = self.motor_current_offset_b.get_mut(index) {
+            *slot = val;
         }
     }
 
@@ -1279,12 +1355,12 @@ impl ControlTable {
         }
     }
 
-    /// Read calibration command byte from `REG_CALIB_CMD` (0xB0).
+    /// Read calibration command byte from `REG_CALIB_CMD` (`0x1D7`).
     pub fn calib_cmd(&self) -> u8 {
         self.read_u8(REG_CALIB_CMD)
     }
 
-    /// Write calibration command byte to `REG_CALIB_CMD` (0xB0).
+    /// Write calibration command byte to `REG_CALIB_CMD` (`0x1D7`).
     pub fn set_calib_cmd(&mut self, val: u8) {
         self.write_u8(REG_CALIB_CMD, val);
     }
