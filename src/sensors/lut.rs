@@ -10,7 +10,7 @@
 //!
 //! References upstream: N/A (BareFOC extension for off-axis magnetic sensing).
 
-use crate::math::_2PI;
+use crate::math::{_PI, _2PI};
 
 /// Binary magic header for NVM-serialized [`SensorLut1D`] blobs.
 pub const LUT_MAGIC: [u8; 4] = *b"SLUT";
@@ -379,10 +379,28 @@ impl<const N: usize> SensorLut1D<N> {
         mech_min: f32,
         mech_max: f32,
     ) -> Option<Self> {
-        if N < 2 || N > u8::MAX as usize || samples.len() < 2 {
+        Self::fit_uniform_knots(samples, mech_min, mech_max, N)
+    }
+
+    /// Resamples a dense monotonic raw-angle capture into `knot_count` evenly-spaced
+    /// knots (`2..=N`, e.g. `5..=16` for 1-DOF sweeps) mapping `raw_i -> mech_i`,
+    /// with `mech_i` linearly spaced between `mech_min` and `mech_max`.
+    ///
+    /// Handles both ascending and descending raw sweeps. Always creates a bounded
+    /// (`wrap_2pi = false`) LUT.
+    pub fn fit_uniform_knots(
+        samples: &[f32],
+        mech_min: f32,
+        mech_max: f32,
+        knot_count: usize,
+    ) -> Option<Self> {
+        if knot_count < 2 || knot_count > N || knot_count > u8::MAX as usize || samples.len() < 2 {
             return None;
         }
-        if !mech_min.is_finite() || !mech_max.is_finite() || libm::fabsf(mech_max - mech_min) <= MONOTONIC_EPS {
+        if !mech_min.is_finite()
+            || !mech_max.is_finite()
+            || libm::fabsf(mech_max - mech_min) <= MONOTONIC_EPS
+        {
             return None;
         }
 
@@ -411,9 +429,9 @@ impl<const N: usize> SensorLut1D<N> {
         let mut raw_knots = [0.0_f32; N];
         let mut mech_knots = [0.0_f32; N];
         let last_sample = (sc - 1) as f32;
-        let last_knot = (N - 1) as f32;
+        let last_knot = (knot_count - 1) as f32;
 
-        for i in 0..N {
+        for i in 0..knot_count {
             let frac_k = (i as f32) / last_knot;
             let u = frac_k * last_sample;
             let mut idx = u as usize;
@@ -425,7 +443,7 @@ impl<const N: usize> SensorLut1D<N> {
             mech_knots[i] = mech_min + frac_k * (mech_max - mech_min);
         }
 
-        Self::from_knots(&raw_knots, &mech_knots, false)
+        Self::from_knots(&raw_knots[..knot_count], &mech_knots[..knot_count], false)
     }
 
     /// Serializes the LUT into a compact little-endian byte buffer for NVM storage.
@@ -533,6 +551,316 @@ impl<const N: usize> SensorLut1D<N> {
         }
 
         Self::from_knots(&raw[..count], &mech[..count], wrap_2pi)
+    }
+}
+
+/// Configuration for [`fit_1dof_lut_from_sweeps`].
+///
+/// References upstream: N/A (BareFOC extension for time-based 1-DOF LUT calibration).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepLutConfig {
+    /// True mechanical angle at the negative hard stop (rad).
+    pub mech_min: f32,
+    /// True mechanical angle at the positive hard stop (rad).
+    pub mech_max: f32,
+    /// Number of uniform knots to fit (`5..=N`, capped at `16`).
+    pub knot_count: usize,
+    /// Minimum acceptable unwrapped sensor span per leg (rad).
+    pub min_span_rad: f32,
+    /// Maximum acceptable unwrapped sensor span per leg and per adjacent step (rad).
+    pub max_span_rad: f32,
+    /// Maximum allowed difference `||Δraw_fwd| - |Δraw_rev||` between legs (rad).
+    pub max_leg_asymmetry_rad: f32,
+    /// Maximum allowed pointwise hysteresis `|raw_fwd(u_k) - raw_rev(u_k)|` (rad).
+    pub max_hysteresis_rad: f32,
+    /// Maximum allowed backward excursion within a single leg due to noise/cogging (rad).
+    pub reversal_tol_rad: f32,
+    /// Minimum number of samples required in each trimmed sweep leg.
+    pub min_samples_per_leg: usize,
+}
+
+impl Default for SweepLutConfig {
+    fn default() -> Self {
+        Self {
+            mech_min: -1.0,
+            mech_max: 1.0,
+            knot_count: 9,
+            min_span_rad: 15.0 * (_PI / 180.0),
+            max_span_rad: 360.0 * (_PI / 180.0),
+            max_leg_asymmetry_rad: 0.25,
+            max_hysteresis_rad: 0.35,
+            reversal_tol_rad: 0.08,
+            min_samples_per_leg: 8,
+        }
+    }
+}
+
+/// Failure modes returned by [`fit_1dof_lut_from_sweeps`].
+///
+/// References upstream: N/A (BareFOC extension for time-based 1-DOF LUT calibration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepLutError {
+    /// Invalid configuration (non-finite bounds, `knot_count` outside `5..=min(N, 16)`,
+    /// mismatched slice lengths, or non-increasing/zero-duration timestamps).
+    InvalidConfig,
+    /// Either sweep leg contains fewer than `min_samples_per_leg` samples.
+    TooFewSamples,
+    /// Encountered a `NaN` or `±Inf` timestamp or sensor angle.
+    NonFiniteSample,
+    /// Measured span or single-step jump fell outside `[min_span_rad, max_span_rad]`.
+    SpanOutOfBounds,
+    /// Forward and reverse leg spans differed by more than `max_leg_asymmetry_rad`.
+    LegAsymmetry,
+    /// Peak hysteresis `|raw_fwd(u_k) - raw_rev(u_k)|` exceeded `max_hysteresis_rad`.
+    ExcessiveHysteresis,
+    /// A sweep leg reversed backward beyond `reversal_tol_rad`.
+    NonMonotonic,
+    /// Averaged knot angles were not strictly monotonic after resampling.
+    NonMonotonicKnots,
+}
+
+/// Quality diagnostics produced by [`fit_1dof_lut_from_sweeps`].
+///
+/// References upstream: N/A (BareFOC extension for time-based 1-DOF LUT calibration).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepLutDiagnostics {
+    /// Number of knots in the fitted LUT.
+    pub knot_count: u8,
+    /// Absolute unwrapped sensor span of the forward leg (rad).
+    pub span_fwd_rad: f32,
+    /// Absolute unwrapped sensor span of the reverse leg (rad).
+    pub span_rev_rad: f32,
+    /// Peak pointwise hysteresis `|raw_fwd(u_k) - raw_rev(u_k)|` across all knots (rad).
+    pub max_hysteresis_rad: f32,
+    /// `true` if raw sensor angle decreased during the forward sweep (`raw_pos < raw_neg`).
+    pub reversed_polarity: bool,
+    /// Total number of `2π` wraparound transitions unwrapped across both legs.
+    pub wrap_jumps_unwrapped: u16,
+}
+
+/// Fits a bounded 1-DOF [`SensorLut1D`] from trimmed time-stamped forward (`-V -> +V`)
+/// and reverse (`+V -> -V`) constant-voltage sweep legs.
+///
+/// Normalizes each leg in time to mechanical fraction `u ∈ [0, 1]`, sequentially unwraps
+/// `2π` transitions, aligns the reverse leg onto the forward leg's unwrapped branch,
+/// resamples both onto a uniform `knot_count` grid, averages forward and reverse to cancel
+/// symmetric backlash and filter/I2C lag, and constructs a sorted `SensorLut1D<N>`.
+///
+/// References upstream: N/A (BareFOC extension for time-based 1-DOF LUT calibration).
+pub fn fit_1dof_lut_from_sweeps<const N: usize>(
+    fwd_t: &[f32],
+    fwd_raw: &[f32],
+    rev_t: &[f32],
+    rev_raw: &[f32],
+    cfg: &SweepLutConfig,
+) -> Result<(SensorLut1D<N>, SweepLutDiagnostics), SweepLutError> {
+    let max_k = if N < 16 { N } else { 16 };
+    if cfg.knot_count < 5 || cfg.knot_count > max_k {
+        return Err(SweepLutError::InvalidConfig);
+    }
+    if !cfg.mech_min.is_finite()
+        || !cfg.mech_max.is_finite()
+        || libm::fabsf(cfg.mech_max - cfg.mech_min) <= MONOTONIC_EPS
+        || !cfg.min_span_rad.is_finite()
+        || !cfg.max_span_rad.is_finite()
+        || cfg.min_span_rad <= 0.0
+        || cfg.max_span_rad <= cfg.min_span_rad
+        || !cfg.max_leg_asymmetry_rad.is_finite()
+        || cfg.max_leg_asymmetry_rad < 0.0
+        || !cfg.max_hysteresis_rad.is_finite()
+        || cfg.max_hysteresis_rad < 0.0
+        || !cfg.reversal_tol_rad.is_finite()
+        || cfg.reversal_tol_rad < 0.0
+    {
+        return Err(SweepLutError::InvalidConfig);
+    }
+    if fwd_t.len() != fwd_raw.len() || rev_t.len() != rev_raw.len() {
+        return Err(SweepLutError::InvalidConfig);
+    }
+    let min_samples = if cfg.min_samples_per_leg < 2 {
+        2
+    } else {
+        cfg.min_samples_per_leg
+    };
+    if fwd_raw.len() < min_samples || rev_raw.len() < min_samples {
+        return Err(SweepLutError::TooFewSamples);
+    }
+
+    let (fwd_start, fwd_end, fwd_jumps) =
+        validate_and_unwrap_leg(fwd_t, fwd_raw, 0.0, cfg.max_span_rad, cfg.reversal_tol_rad)?;
+    let rev_shift = _2PI * libm::floorf((fwd_end - rev_raw[0] + _PI) / _2PI);
+    let (rev_start, rev_end, rev_jumps) =
+        validate_and_unwrap_leg(rev_t, rev_raw, rev_shift, cfg.max_span_rad, cfg.reversal_tol_rad)?;
+
+    let span_fwd = libm::fabsf(fwd_end - fwd_start);
+    let span_rev = libm::fabsf(rev_end - rev_start);
+    if span_fwd < cfg.min_span_rad
+        || span_fwd > cfg.max_span_rad
+        || span_rev < cfg.min_span_rad
+        || span_rev > cfg.max_span_rad
+    {
+        return Err(SweepLutError::SpanOutOfBounds);
+    }
+    if libm::fabsf(span_fwd - span_rev) > cfg.max_leg_asymmetry_rad {
+        return Err(SweepLutError::LegAsymmetry);
+    }
+
+    let k = cfg.knot_count;
+    let mut fwd_grid = [0.0_f32; N];
+    let mut rev_grid = [0.0_f32; N];
+    resample_unwrapped_leg(fwd_t, fwd_raw, 0.0, false, &mut fwd_grid[..k]);
+    resample_unwrapped_leg(rev_t, rev_raw, rev_shift, true, &mut rev_grid[..k]);
+
+    let mut raw_avg = [0.0_f32; N];
+    let mut mech_grid = [0.0_f32; N];
+    let mut max_hyst = 0.0_f32;
+    let last_k = (k - 1) as f32;
+    for i in 0..k {
+        let h = libm::fabsf(fwd_grid[i] - rev_grid[i]);
+        if h > max_hyst {
+            max_hyst = h;
+        }
+        raw_avg[i] = 0.5 * (fwd_grid[i] + rev_grid[i]);
+        let u = (i as f32) / last_k;
+        mech_grid[i] = cfg.mech_min + u * (cfg.mech_max - cfg.mech_min);
+    }
+    if max_hyst > cfg.max_hysteresis_rad {
+        return Err(SweepLutError::ExcessiveHysteresis);
+    }
+
+    let lut = SensorLut1D::<N>::from_knots(&raw_avg[..k], &mech_grid[..k], false)
+        .ok_or(SweepLutError::NonMonotonicKnots)?;
+
+    Ok((
+        lut,
+        SweepLutDiagnostics {
+            knot_count: k as u8,
+            span_fwd_rad: span_fwd,
+            span_rev_rad: span_rev,
+            max_hysteresis_rad: max_hyst,
+            reversed_polarity: fwd_end < fwd_start,
+            wrap_jumps_unwrapped: fwd_jumps.saturating_add(rev_jumps),
+        },
+    ))
+}
+
+#[inline]
+fn unwrap_step(prev_raw: f32, cur_raw: f32) -> (f32, u16) {
+    let mut delta = cur_raw - prev_raw;
+    let mut jumps = 0u16;
+    while delta > _PI {
+        delta -= _2PI;
+        jumps = jumps.saturating_add(1);
+    }
+    while delta < -_PI {
+        delta += _2PI;
+        jumps = jumps.saturating_add(1);
+    }
+    (delta, jumps)
+}
+
+fn validate_and_unwrap_leg(
+    times: &[f32],
+    raw: &[f32],
+    start_shift: f32,
+    max_step_rad: f32,
+    reversal_tol_rad: f32,
+) -> Result<(f32, f32, u16), SweepLutError> {
+    let n = raw.len();
+    for i in 0..n {
+        if !times[i].is_finite() || !raw[i].is_finite() {
+            return Err(SweepLutError::NonFiniteSample);
+        }
+        if i > 0 && times[i] < times[i - 1] {
+            return Err(SweepLutError::InvalidConfig);
+        }
+    }
+    if (times[n - 1] - times[0]) <= MONOTONIC_EPS {
+        return Err(SweepLutError::InvalidConfig);
+    }
+
+    let start = raw[0] + start_shift;
+    let mut prev = start;
+    let mut jumps = 0u16;
+    for i in 1..n {
+        let (delta, j) = unwrap_step(raw[i - 1], raw[i]);
+        if libm::fabsf(delta) > max_step_rad {
+            return Err(SweepLutError::SpanOutOfBounds);
+        }
+        jumps = jumps.saturating_add(j);
+        prev += delta;
+    }
+    let end = prev;
+    let sign = if end >= start { 1.0 } else { -1.0 };
+
+    // Second pass: verify monotonic progress within `reversal_tol_rad`.
+    prev = start;
+    let mut extreme = start;
+    for i in 1..n {
+        let (delta, _) = unwrap_step(raw[i - 1], raw[i]);
+        prev += delta;
+        let advance = sign * (prev - extreme);
+        if advance > 0.0 {
+            extreme = prev;
+        } else if -advance > reversal_tol_rad {
+            return Err(SweepLutError::NonMonotonic);
+        }
+    }
+
+    Ok((start, end, jumps))
+}
+
+fn resample_unwrapped_leg(
+    times: &[f32],
+    raw: &[f32],
+    start_shift: f32,
+    reverse_u: bool,
+    out: &mut [f32],
+) {
+    let n = raw.len();
+    let k = out.len();
+    let t0 = times[0];
+    let dt = times[n - 1] - t0;
+    let last_k = (k - 1) as f32;
+
+    let mut idx = 0usize;
+    let mut cur_val = raw[0] + start_shift;
+    let mut next_val = cur_val;
+    let mut cur_u = 0.0_f32;
+    let mut next_u = 0.0_f32;
+
+    if n > 1 {
+        let (delta, _) = unwrap_step(raw[0], raw[1]);
+        next_val = cur_val + delta;
+        next_u = (times[1] - t0) / dt;
+    }
+
+    for j in 0..k {
+        let target_u = (j as f32) / last_k;
+        while idx + 1 < n - 1 && next_u < target_u {
+            idx += 1;
+            cur_val = next_val;
+            cur_u = next_u;
+            let (delta, _) = unwrap_step(raw[idx], raw[idx + 1]);
+            next_val = cur_val + delta;
+            next_u = (times[idx + 1] - t0) / dt;
+        }
+        let seg = next_u - cur_u;
+        let alpha = if seg > MONOTONIC_EPS {
+            let a = (target_u - cur_u) / seg;
+            if a < 0.0 {
+                0.0
+            } else if a > 1.0 {
+                1.0
+            } else {
+                a
+            }
+        } else {
+            0.0
+        };
+        let interp = cur_val + alpha * (next_val - cur_val);
+        let out_idx = if reverse_u { k - 1 - j } else { j };
+        out[out_idx] = interp;
     }
 }
 
@@ -867,5 +1195,194 @@ mod tests {
         assert_eq!(lut.len, 0);
         assert_eq!(lut.flags_byte(), 0);
         assert!(!lut.set_enabled(true));
+    }
+
+    #[test]
+    fn fit_uniform_knots_variable_count_5_to_16() {
+        const S: usize = 101;
+        let mut samples = [0.0_f32; S];
+        for i in 0..S {
+            let u = (i as f32) / ((S - 1) as f32);
+            samples[i] = -1.0 + 2.0 * u + 0.12 * libm::sinf(u * _PI);
+        }
+        for k in 5..=16 {
+            let lut: SensorLut1D<16> =
+                SensorLut1D::fit_uniform_knots(&samples, -1.0, 1.0, k).unwrap();
+            assert!(lut.is_enabled());
+            assert!(!lut.wrap_2pi);
+            assert_eq!(lut.len, k as u8);
+            assert!((lut.apply(samples[0]) - (-1.0)).abs() < 1e-5);
+            assert!((lut.apply(samples[S - 1]) - 1.0).abs() < 1e-5);
+        }
+        assert!(SensorLut1D::<16>::fit_uniform_knots(&samples, -1.0, 1.0, 1).is_none());
+        assert!(SensorLut1D::<16>::fit_uniform_knots(&samples, -1.0, 1.0, 17).is_none());
+    }
+
+    #[test]
+    fn fit_1dof_lut_cancels_symmetric_backlash_and_lag() {
+        const S: usize = 61;
+        let mech_min = -1.0_f32;
+        let mech_max = 1.0_f32;
+        let backlash = 0.08_f32; // +/- 0.08 rad lag on each leg
+
+        let mut fwd_t = [0.0_f32; S];
+        let mut fwd_raw = [0.0_f32; S];
+        let mut rev_t = [0.0_f32; S];
+        let mut rev_raw = [0.0_f32; S];
+
+        let sensor_fn = |m: f32| m + 0.18 * libm::sinf(m * 1.4) + 0.3;
+
+        for i in 0..S {
+            let u = (i as f32) / ((S - 1) as f32);
+            let m_fwd = mech_min + u * (mech_max - mech_min);
+            let m_rev = mech_max - u * (mech_max - mech_min);
+            fwd_t[i] = u * 2.0;
+            rev_t[i] = u * 2.0;
+            fwd_raw[i] = sensor_fn(m_fwd) - backlash;
+            rev_raw[i] = sensor_fn(m_rev) + backlash;
+        }
+
+        let cfg = SweepLutConfig {
+            mech_min,
+            mech_max,
+            knot_count: 11,
+            max_hysteresis_rad: 0.25,
+            ..Default::default()
+        };
+        let (lut, diag) =
+            fit_1dof_lut_from_sweeps::<16>(&fwd_t, &fwd_raw, &rev_t, &rev_raw, &cfg).unwrap();
+
+        assert!(lut.is_enabled());
+        assert_eq!(diag.knot_count, 11);
+        assert!(!diag.reversed_polarity);
+        assert_eq!(diag.wrap_jumps_unwrapped, 0);
+        assert!((diag.max_hysteresis_rad - 2.0 * backlash).abs() < 0.02);
+
+        // Averaged LUT should recover the true zero-backlash sensor curve accurately.
+        for i in 0..S {
+            let u = (i as f32) / ((S - 1) as f32);
+            let true_m = mech_min + u * (mech_max - mech_min);
+            let err = libm::fabsf(lut.apply(sensor_fn(true_m)) - true_m);
+            assert!(err < 0.015, "u={u}, err={err}");
+        }
+    }
+
+    #[test]
+    fn fit_1dof_lut_handles_reversed_polarity_and_2pi_wrap() {
+        const S: usize = 65;
+        let mech_min = -1.0_f32;
+        let mech_max = 1.0_f32;
+        let mut fwd_t = [0.0_f32; S];
+        let mut fwd_raw = [0.0_f32; S];
+        let mut rev_t = [0.0_f32; S];
+        let mut rev_raw = [0.0_f32; S];
+
+        // Descending raw angle crossing the 0 / 2π boundary.
+        let wrap0 = |x: f32| wrap_into_period(x, 0.0, _2PI);
+        for i in 0..S {
+            let u = (i as f32) / ((S - 1) as f32);
+            fwd_t[i] = u;
+            rev_t[i] = u;
+            fwd_raw[i] = wrap0(0.8 - 2.0 * u);
+            rev_raw[i] = wrap0(-1.2 + 2.0 * u);
+        }
+
+        let cfg = SweepLutConfig {
+            mech_min,
+            mech_max,
+            knot_count: 9,
+            ..Default::default()
+        };
+        let (lut, diag) =
+            fit_1dof_lut_from_sweeps::<16>(&fwd_t, &fwd_raw, &rev_t, &rev_raw, &cfg).unwrap();
+
+        assert!(diag.reversed_polarity);
+        assert!(diag.wrap_jumps_unwrapped >= 2);
+        assert_eq!(lut.len, 9);
+        assert!((diag.span_fwd_rad - 2.0).abs() < 1e-4);
+        assert!((diag.span_rev_rad - 2.0).abs() < 1e-4);
+        // Endpoints map properly (from_knots sorts raw ascending internally).
+        assert!((lut.apply(lut.raw_rad[0]) - mech_max).abs() < 1e-4);
+        assert!((lut.apply(lut.raw_rad[8]) - mech_min).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fit_1dof_lut_rejects_failures() {
+        let cfg = SweepLutConfig {
+            mech_min: -1.0,
+            mech_max: 1.0,
+            knot_count: 9,
+            min_span_rad: 0.5,
+            max_span_rad: 4.0,
+            max_leg_asymmetry_rad: 0.2,
+            max_hysteresis_rad: 0.25,
+            reversal_tol_rad: 0.05,
+            min_samples_per_leg: 8,
+        };
+
+        let make_leg = |n: usize, start: f32, end: f32| {
+            let mut t = [0.0_f32; 16];
+            let mut r = [0.0_f32; 16];
+            for i in 0..n {
+                let u = (i as f32) / ((n - 1) as f32);
+                t[i] = u;
+                r[i] = start + u * (end - start);
+            }
+            (t, r)
+        };
+
+        let (ft, fr) = make_leg(12, 0.0, 2.0);
+        let (rt, rr) = make_leg(12, 2.0, 0.0);
+
+        // Invalid knot counts
+        let bad_k = SweepLutConfig { knot_count: 4, ..cfg };
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..12], &fr[..12], &rt[..12], &rr[..12], &bad_k),
+            Err(SweepLutError::InvalidConfig)
+        );
+
+        // Too few samples
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..5], &fr[..5], &rt[..12], &rr[..12], &cfg),
+            Err(SweepLutError::TooFewSamples)
+        );
+
+        // NaN sample
+        let mut bad_fr = fr;
+        bad_fr[3] = f32::NAN;
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..12], &bad_fr[..12], &rt[..12], &rr[..12], &cfg),
+            Err(SweepLutError::NonFiniteSample)
+        );
+
+        // Span too small
+        let (st, sr) = make_leg(12, 0.0, 0.1);
+        let (srt, srr) = make_leg(12, 0.1, 0.0);
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&st[..12], &sr[..12], &srt[..12], &srr[..12], &cfg),
+            Err(SweepLutError::SpanOutOfBounds)
+        );
+
+        // Leg asymmetry
+        let (at, ar) = make_leg(12, 2.0, 0.5);
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..12], &fr[..12], &at[..12], &ar[..12], &cfg),
+            Err(SweepLutError::LegAsymmetry)
+        );
+
+        // Excessive hysteresis
+        let (ht, hr) = make_leg(12, 2.4, 0.4);
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..12], &fr[..12], &ht[..12], &hr[..12], &cfg),
+            Err(SweepLutError::ExcessiveHysteresis)
+        );
+
+        // Non-monotonic reversal beyond tolerance
+        let mut nm_fr = fr;
+        nm_fr[6] -= 0.4;
+        assert_eq!(
+            fit_1dof_lut_from_sweeps::<16>(&ft[..12], &nm_fr[..12], &rt[..12], &rr[..12], &cfg),
+            Err(SweepLutError::NonMonotonic)
+        );
     }
 }
