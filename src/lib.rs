@@ -65,6 +65,10 @@ pub use traits::{CANONICAL_HEX_LEN, HardwareUid, MAX_UID_BYTES, StaticUid};
 pub use traits::{CsaGainControl, CsaGainError, FocPlatform, NoopWatchdog, Watchdog};
 
 pub mod sensors;
+pub use sensors::aux::{
+    AuxCapability, AuxEvent, AuxSensor, AuxSensorConfig, AuxSensorEffectiveConfig,
+    AuxSensorReading, AuxSensorStatus, I2cRegBus, ImuSample, MagSample, RegBus, SpiRegBus, _G,
+};
 pub use sensors::lut::{SensorLut1D, LUT_HEADER_LEN, LUT_MAGIC, LUT_VERSION};
 pub use sensors::discovery::{
     scan_i2c_all, scan_i2c_all_with_health, scan_i2c_bus, scan_i2c_range,

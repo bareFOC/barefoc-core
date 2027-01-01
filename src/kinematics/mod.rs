@@ -29,8 +29,10 @@ pub mod trajectory;
 pub mod transmission;
 
 pub use servo_state::{
-    build_dynamic_transmission, DcRunnerState, DynamicTransmissionSpec, SharedServoDefaults,
-    SharedServoState,
+    apply_manual_zero, apply_midpoint_zero, build_dynamic_transmission, DcRunnerState,
+    DynamicTransmissionSpec, SetZeroMode, SharedServoDefaults, SharedServoState,
+    ZeroPositionError, ZeroPositionResult, CMD_SET_ZERO_MANUAL, CMD_SET_ZERO_MIDPOINT,
+    CMD_SET_ZERO_NONE,
 };
 
 pub use actuator::{Actuator1DOF, DualLoop1DOF, Joint1DOF, MotorChannel, MotorControl, OuterController};

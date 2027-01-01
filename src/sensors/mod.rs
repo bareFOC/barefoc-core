@@ -27,6 +27,7 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod aux;
 pub mod discovery;
 pub mod encoder;
 pub mod generic;
@@ -38,6 +39,12 @@ pub mod magnetic_pwm;
 pub mod magnetic_spi;
 pub mod proxy;
 
+pub use aux::{
+    AuxCapability, AuxEvent, AuxPollOutcome, AuxPollPolicy, AuxSensor, AuxSensorConfig,
+    AuxSensorEffectiveConfig, AuxSensorPoller, AuxSensorReading, AuxSensorRole, AuxSensorStatus,
+    I2cRegBus, ImuSample, MagSample, RegBus, SpiRegBus, AUX_DEFAULT_ERROR_BACKOFF_US, _DEG_TO_RAD,
+    _G,
+};
 pub use lut::SensorLut1D;
 pub use magnetic_i2c::SharedI2cDevice;
 pub use magnetic_spi::{ExclusiveSpiDevice, SharedSpiDevice};

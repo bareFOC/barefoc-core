@@ -115,7 +115,7 @@ impl SharedServoState {
             enabled: false,
             status: 1,
             controller_mode: 0,
-            sensor_bus_freq_hz: 1_000_000,
+            sensor_bus_freq_hz: 400_000,
             sensor_range: 1,
             sensor_averaging: 0,
             sensor_crc_enable: 0,
@@ -359,6 +359,113 @@ pub fn build_dynamic_transmission<const LUT_N: usize>(
                 .with_backlash(spec.backlash_delta, spec.omega_thresh),
         ),
     }
+}
+
+/// Idle / no-op value for the MultiBus `REG_SET_ZERO_CMD` (`0x03E4`) register.
+pub const CMD_SET_ZERO_NONE: u8 = 0;
+/// Manual zero ("Set Zero Here"): captures the current linearized angle as `zero_offset`.
+pub const CMD_SET_ZERO_MANUAL: u8 = 1;
+/// Midpoint zero ("Center Between Limits"): sets `zero_offset` to the midpoint of valid soft limits.
+pub const CMD_SET_ZERO_MIDPOINT: u8 = 2;
+
+/// Zero-position command mode decoded from `REG_SET_ZERO_CMD` (`0x03E4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SetZeroMode {
+    /// No-op / idle.
+    None = CMD_SET_ZERO_NONE,
+    /// Capture current linearized shaft angle (after `SensorLut1D`, before `zero_offset`).
+    Manual = CMD_SET_ZERO_MANUAL,
+    /// Re-center `zero_offset` and soft travel limits symmetrically around their midpoint.
+    Midpoint = CMD_SET_ZERO_MIDPOINT,
+}
+
+impl SetZeroMode {
+    /// Decode a raw register command byte into a [`SetZeroMode`].
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            CMD_SET_ZERO_NONE => Some(Self::None),
+            CMD_SET_ZERO_MANUAL => Some(Self::Manual),
+            CMD_SET_ZERO_MIDPOINT => Some(Self::Midpoint),
+            _ => None,
+        }
+    }
+}
+
+/// Updated zero offset and soft travel limits returned by zero-position helpers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZeroPositionResult {
+    /// Updated mechanical zero offset (rad).
+    pub zero_offset: f32,
+    /// Updated minimum soft travel limit (rad) in the new zero frame.
+    pub min_position_limit: f32,
+    /// Updated maximum soft travel limit (rad) in the new zero frame.
+    pub max_position_limit: f32,
+}
+
+/// Validation failure returned by [`apply_manual_zero`] or [`apply_midpoint_zero`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroPositionError {
+    /// Input `old_zero` or `current_linear_angle` is non-finite (`NaN`/inf).
+    InvalidAngle,
+    /// Soft travel limits are non-finite, equal, or inverted (`min >= max`).
+    InvalidLimits,
+}
+
+/// Manual zero ("Set Zero Here") helper.
+///
+/// Captures `current_linear_angle` (the shaft angle after `SensorLut1D`, before
+/// `zero_offset`) as the new `zero_offset`. If the existing soft limits are valid
+/// (`min_limit < max_limit` and both finite), shifts both by `old_zero - new_zero`
+/// so the physical hard stops remain fixed in world coordinates.
+pub fn apply_manual_zero(
+    old_zero: f32,
+    current_linear_angle: f32,
+    min_limit: f32,
+    max_limit: f32,
+) -> Result<ZeroPositionResult, ZeroPositionError> {
+    if !old_zero.is_finite() || !current_linear_angle.is_finite() {
+        return Err(ZeroPositionError::InvalidAngle);
+    }
+    let new_zero = current_linear_angle;
+    let delta = old_zero - new_zero;
+    let (new_min, new_max) =
+        if min_limit.is_finite() && max_limit.is_finite() && min_limit < max_limit {
+            (min_limit + delta, max_limit + delta)
+        } else {
+            (min_limit, max_limit)
+        };
+    Ok(ZeroPositionResult {
+        zero_offset: new_zero,
+        min_position_limit: new_min,
+        max_position_limit: new_max,
+    })
+}
+
+/// Midpoint zero ("Center Between Limits") helper.
+///
+/// Requires valid soft travel limits (`min_limit < max_limit`, both finite) and
+/// a finite `old_zero`. Advances `zero_offset` by `(min_limit + max_limit) * 0.5`
+/// and re-centers the soft limits symmetrically to `[-half_span, +half_span]`,
+/// where `half_span = (max_limit - min_limit) * 0.5`.
+pub fn apply_midpoint_zero(
+    old_zero: f32,
+    min_limit: f32,
+    max_limit: f32,
+) -> Result<ZeroPositionResult, ZeroPositionError> {
+    if !old_zero.is_finite() {
+        return Err(ZeroPositionError::InvalidAngle);
+    }
+    if !min_limit.is_finite() || !max_limit.is_finite() || min_limit >= max_limit {
+        return Err(ZeroPositionError::InvalidLimits);
+    }
+    let midpoint = (min_limit + max_limit) * 0.5;
+    let half_span = (max_limit - min_limit) * 0.5;
+    Ok(ZeroPositionResult {
+        zero_offset: old_zero + midpoint,
+        min_position_limit: -half_span,
+        max_position_limit: half_span,
+    })
 }
 
 /// Hardware-agnostic multi-axis runner state shared across board runners.
@@ -617,5 +724,97 @@ mod tests {
         assert_eq!(destination.mag_y, 20.0);
         assert_eq!(destination.mag_z, 30.0);
         assert_eq!(destination.mag_norm, 37.4);
+    }
+
+    #[test]
+    fn set_zero_mode_decoding() {
+        assert_eq!(SetZeroMode::from_u8(CMD_SET_ZERO_NONE), Some(SetZeroMode::None));
+        assert_eq!(
+            SetZeroMode::from_u8(CMD_SET_ZERO_MANUAL),
+            Some(SetZeroMode::Manual)
+        );
+        assert_eq!(
+            SetZeroMode::from_u8(CMD_SET_ZERO_MIDPOINT),
+            Some(SetZeroMode::Midpoint)
+        );
+        assert_eq!(SetZeroMode::from_u8(3), None);
+        assert_eq!(SetZeroMode::from_u8(0xFF), None);
+    }
+
+    #[test]
+    fn manual_zero_shifts_valid_limits_to_preserve_world_stops() {
+        // World hard stops were at -1.0 + 0.5 = -0.5 and +2.0 + 0.5 = +2.5.
+        let res = apply_manual_zero(0.5, 1.25, -1.0, 2.0).unwrap();
+        assert!((res.zero_offset - 1.25).abs() < 1e-6);
+        assert!((res.min_position_limit - (-1.75)).abs() < 1e-6);
+        assert!((res.max_position_limit - 1.25).abs() < 1e-6);
+        // Check physical hard stops stay fixed in world coordinates.
+        assert!((res.min_position_limit + res.zero_offset - (-0.5)).abs() < 1e-6);
+        assert!((res.max_position_limit + res.zero_offset - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn manual_zero_leaves_invalid_or_unset_limits_unchanged() {
+        let res_unset = apply_manual_zero(0.2, 1.0, 0.0, 0.0).unwrap();
+        assert!((res_unset.zero_offset - 1.0).abs() < 1e-6);
+        assert_eq!(res_unset.min_position_limit, 0.0);
+        assert_eq!(res_unset.max_position_limit, 0.0);
+
+        let res_inv = apply_manual_zero(0.2, 1.0, 2.0, -1.0).unwrap();
+        assert!((res_inv.zero_offset - 1.0).abs() < 1e-6);
+        assert_eq!(res_inv.min_position_limit, 2.0);
+        assert_eq!(res_inv.max_position_limit, -1.0);
+    }
+
+    #[test]
+    fn manual_zero_rejects_non_finite_angles() {
+        assert_eq!(
+            apply_manual_zero(f32::NAN, 1.0, -1.0, 1.0),
+            Err(ZeroPositionError::InvalidAngle)
+        );
+        assert_eq!(
+            apply_manual_zero(0.0, f32::INFINITY, -1.0, 1.0),
+            Err(ZeroPositionError::InvalidAngle)
+        );
+    }
+
+    #[test]
+    fn midpoint_zero_re_centers_limits_symmetrically() {
+        // World hard stops: (-0.5 + 0.3) = -0.2 and (2.5 + 0.3) = 2.8; center = 1.3; span = 3.0.
+        let res = apply_midpoint_zero(0.3, -0.5, 2.5).unwrap();
+        assert!((res.zero_offset - 1.3).abs() < 1e-6);
+        assert!((res.min_position_limit - (-1.5)).abs() < 1e-6);
+        assert!((res.max_position_limit - 1.5).abs() < 1e-6);
+        // Physical hard stops unchanged in world coordinates.
+        assert!((res.min_position_limit + res.zero_offset - (-0.2)).abs() < 1e-6);
+        assert!((res.max_position_limit + res.zero_offset - 2.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn midpoint_zero_rejects_equal_inverted_and_non_finite_limits() {
+        assert_eq!(
+            apply_midpoint_zero(0.0, 0.0, 0.0),
+            Err(ZeroPositionError::InvalidLimits)
+        );
+        assert_eq!(
+            apply_midpoint_zero(0.0, 1.0, 1.0),
+            Err(ZeroPositionError::InvalidLimits)
+        );
+        assert_eq!(
+            apply_midpoint_zero(0.0, 2.0, -1.0),
+            Err(ZeroPositionError::InvalidLimits)
+        );
+        assert_eq!(
+            apply_midpoint_zero(0.0, f32::NAN, 1.0),
+            Err(ZeroPositionError::InvalidLimits)
+        );
+        assert_eq!(
+            apply_midpoint_zero(0.0, -1.0, f32::INFINITY),
+            Err(ZeroPositionError::InvalidLimits)
+        );
+        assert_eq!(
+            apply_midpoint_zero(f32::NAN, -1.0, 1.0),
+            Err(ZeroPositionError::InvalidAngle)
+        );
     }
 }

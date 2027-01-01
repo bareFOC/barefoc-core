@@ -174,7 +174,13 @@ fn record_discovered(
         .iter_mut()
         .find(|s| s.sensor_type == sensor_type && s.bus_addr_or_cs == addr)
     {
-        if freq > existing.max_freq_hz {
+        let promote = match (existing.health_flags, health_flags) {
+            (SCAN_FLAG_LIVE, SCAN_FLAG_LIVE) => freq > existing.max_freq_hz,
+            (_, SCAN_FLAG_LIVE) => true,
+            (SCAN_FLAG_LIVE, _) => false,
+            _ => freq > existing.max_freq_hz,
+        };
+        if promote {
             existing.max_freq_hz = freq;
             existing.health_flags = health_flags;
         }
