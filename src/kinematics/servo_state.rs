@@ -171,7 +171,11 @@ impl SharedServoState {
         self.sensor_offset_1 = other.sensor_offset_1;
         self.sensor_offset_2 = other.sensor_offset_2;
         self.sensor_direction = other.sensor_direction;
-        self.disable_mode = other.disable_mode;
+        // `disable_mode` is intentionally NOT copied here: it is written via the
+        // extended `REG_DISABLE_MODES` (`0x03F0`) hook directly into
+        // `SHARED_CONTROL_TABLE` / `SHARED_DC` and has no `RegisterId` mirror,
+        // so copying it from `MultiMotorState.motors[i]` would revert it to `0`
+        // on the next write-phase latch.
     }
 
     /// Copy runner-owned read-only telemetry fields from another state, leaving
