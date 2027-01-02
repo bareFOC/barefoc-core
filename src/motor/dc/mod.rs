@@ -33,7 +33,7 @@ use crate::motor::enums::{FOCMotorStatus, MotionControlType, TorqueControlType};
 use crate::traits::current_sense::CurrentSense;
 use crate::traits::sensor::Sensor;
 
-use crate::traits::driver::DCDriver;
+use crate::traits::driver::{DCDriver, DisableMode};
 
 // ---------------------------------------------------------------------------
 // DCMotor struct
@@ -244,7 +244,7 @@ where
         self.cfg.enabled = 1;
     }
 
-    /// Disable the motor and driver.
+    /// Disable the motor and driver (high-impedance coast).
     ///
     /// Mirrors upstream `DCMotor::disable()`
     /// ([`DCMotor.cpp`](source/Arduino-FOC-drivers/src/motors/dc/DCMotor.cpp) lines 61–68).
@@ -257,6 +257,26 @@ where
             cs.disable();
         }
         self.cfg.enabled = 0;
+    }
+
+    /// Disable the motor and apply the requested [`DisableMode`].
+    ///
+    /// [`DisableMode::Coast`] delegates to [`Self::disable`]. [`DisableMode::Brake`]
+    /// places the driver in slow-decay short-brake via [`DCDriver::brake`], disables
+    /// current sense if present, and clears `cfg.enabled`.
+    pub fn disable_with_mode(&mut self, mode: DisableMode) {
+        match mode {
+            DisableMode::Coast => self.disable(),
+            DisableMode::Brake => {
+                if let Some(driver) = self.driver.as_mut() {
+                    driver.brake();
+                }
+                if let Some(cs) = self.current_sense.as_mut() {
+                    cs.disable();
+                }
+                self.cfg.enabled = 0;
+            }
+        }
     }
 
     /// Set phase voltage to the motor driver if motor is enabled.
@@ -571,6 +591,7 @@ mod tests {
         params: DCDriverParams,
         last_voltage: f32,
         enabled: bool,
+        braked: bool,
     }
 
     impl MockDCDriver {
@@ -583,6 +604,7 @@ mod tests {
                 params,
                 last_voltage: 0.0,
                 enabled: false,
+                braked: false,
             }
         }
     }
@@ -595,10 +617,18 @@ mod tests {
 
         fn enable(&mut self) {
             self.enabled = true;
+            self.braked = false;
         }
 
         fn disable(&mut self) {
             self.enabled = false;
+            self.braked = false;
+            self.last_voltage = 0.0;
+        }
+
+        fn brake(&mut self) {
+            self.enabled = false;
+            self.braked = true;
             self.last_voltage = 0.0;
         }
 
@@ -963,5 +993,37 @@ mod tests {
         );
         <DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::loop_foc(&mut motor, &clock);
         <DCMotor<'_, _, _, _, _> as MotorControl<TestClock>>::move_motor(&mut motor, 5.0, &clock);
+    }
+
+    #[test]
+    fn test_disable_with_mode_coast_and_brake() {
+        let clock = TestClock::new();
+        let mut motor: TestMotorDummy<'_> = DCMotor::new(&clock);
+        motor.link_driver(MockDCDriver::new());
+        motor.init();
+        assert_eq!(motor.cfg.enabled, 1);
+        assert!(motor.driver().unwrap().enabled);
+        assert!(!motor.driver().unwrap().braked);
+
+        motor.disable_with_mode(DisableMode::Brake);
+        assert_eq!(motor.cfg.enabled, 0);
+        assert!(!motor.driver().unwrap().enabled);
+        assert!(motor.driver().unwrap().braked);
+
+        motor.enable();
+        assert_eq!(motor.cfg.enabled, 1);
+        assert!(motor.driver().unwrap().enabled);
+        assert!(!motor.driver().unwrap().braked);
+
+        motor.disable_with_mode(DisableMode::Coast);
+        assert_eq!(motor.cfg.enabled, 0);
+        assert!(!motor.driver().unwrap().enabled);
+        assert!(!motor.driver().unwrap().braked);
+
+        // Plain disable() stays strictly Coast.
+        motor.disable_with_mode(DisableMode::Brake);
+        assert!(motor.driver().unwrap().braked);
+        motor.disable();
+        assert!(!motor.driver().unwrap().braked);
     }
 }

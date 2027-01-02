@@ -404,6 +404,31 @@ impl Default for DCDriverParams {
     }
 }
 
+/// Output state applied to a motor driver when disabled by host request.
+///
+/// Safety fault disarms always force [`DisableMode::Coast`] (high-impedance).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DisableMode {
+    /// High-impedance outputs (freewheeling / coast).
+    #[default]
+    Coast = 0,
+    /// Slow-decay low-side short-brake (e.g. `IN1=1, IN2=1` on DRV8411A).
+    Brake = 1,
+}
+
+impl DisableMode {
+    /// Decode a raw register byte (`1 => Brake`, all other values including erased `0xFF` => `Coast`).
+    #[inline]
+    pub const fn from_u8(value: u8) -> Self {
+        if value == 1 {
+            Self::Brake
+        } else {
+            Self::Coast
+        }
+    }
+}
+
 /// Abstract single-phase / H-bridge DC motor driver interface.
 ///
 /// Ports the upstream `DCDriver` class
@@ -417,8 +442,13 @@ pub trait DCDriver {
     /// Enable the driver hardware outputs.
     fn enable(&mut self);
 
-    /// Disable the driver hardware outputs.
+    /// Disable the driver hardware outputs (high-impedance coast).
     fn disable(&mut self);
+
+    /// Place the driver hardware outputs into slow-decay short-brake state.
+    ///
+    /// Default implementation is a no-op for drivers that only support Hi-Z coast.
+    fn brake(&mut self) {}
 
     /// Set phase voltage to the hardware.
     ///
@@ -690,5 +720,16 @@ mod tests {
         assert_eq!(d.dc_a, 0.5);
         assert_eq!(d.dc_b, -0.5);
         assert_eq!(d.driver_type(), DriverType::Stepper);
+    }
+
+    #[test]
+    fn disable_mode_discriminants_and_decoding() {
+        assert_eq!(DisableMode::default(), DisableMode::Coast);
+        assert_eq!(DisableMode::Coast as u8, 0);
+        assert_eq!(DisableMode::Brake as u8, 1);
+        assert_eq!(DisableMode::from_u8(0), DisableMode::Coast);
+        assert_eq!(DisableMode::from_u8(1), DisableMode::Brake);
+        assert_eq!(DisableMode::from_u8(2), DisableMode::Coast);
+        assert_eq!(DisableMode::from_u8(0xFF), DisableMode::Coast);
     }
 }

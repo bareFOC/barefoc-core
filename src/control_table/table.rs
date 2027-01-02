@@ -396,6 +396,10 @@ impl ControlTable {
         // Runtime Sensor & Bus Defaults (persisted in EEPROM 0x54..0x5F)
         self.write_u32(REG_SENSOR_BUS_FREQ_HZ, 400_000);
         self.write_u8(REG_SENSOR_RANGE, 1); // Range::High
+        for slot in 0..4 {
+            self.set_sensor_mag_range(slot, 0x03); // XY=High, Z=High
+            self.set_disable_mode(slot, barefoc_registers::DISABLE_MODE_COAST);
+        }
         self.write_u8(REG_SENSOR_AVERAGING, 0); // Avg1x
         self.write_u8(REG_SENSOR_CRC_ENABLE, 0); // CRC disabled
         self.write_u32(REG_PWM_FREQUENCY_HZ, DEFAULT_PWM_FREQUENCY_HZ);
@@ -2347,6 +2351,52 @@ impl ControlTable {
     pub fn set_sensor_angle_plane(&mut self, slot: usize, plane: u8) {
         if let Some(off) = barefoc_registers::reg_sensor_angle_plane(slot) {
             self.write_u8(off, if plane <= 2 { plane } else { 0 });
+        }
+    }
+
+    /// Read the per-slot TMAG5273 magnetic range bitmask for `slot` (`0..4`):
+    /// bit 0 = `Z_RANGE`, bit 1 = `X_Y_RANGE` (`0` = Low, `1` = High).
+    /// Masks reserved bits (`& 0x03`); erased flash `0xFF` safely defaults to `0x03` (High/High).
+    pub fn sensor_mag_range(&self, slot: usize) -> u8 {
+        barefoc_registers::reg_sensor_mag_range(slot)
+            .map(|off| self.read_u8(off) & 0x03)
+            .unwrap_or(0x03)
+    }
+
+    /// Set the per-slot TMAG5273 magnetic range bitmask for `slot` (`0..4`) in EEPROM.
+    /// Stores `packed & 0x03` (bit 0 = `Z_RANGE`, bit 1 = `X_Y_RANGE`).
+    pub fn set_sensor_mag_range(&mut self, slot: usize, packed: u8) {
+        if let Some(off) = barefoc_registers::reg_sensor_mag_range(slot) {
+            self.write_u8(off, packed & 0x03);
+        }
+    }
+
+    /// Read the per-slot motor disable mode for `slot` (`0..4`) from EEPROM:
+    /// `0` = Coast (Hi-Z), `1` = Brake (slow-decay short-brake).
+    /// Any other value (including erased flash `0xFF`) safely defaults to `0` (`Coast`).
+    pub fn disable_mode(&self, slot: usize) -> u8 {
+        barefoc_registers::reg_motor_disable_mode(slot)
+            .map(|off| {
+                let v = self.read_u8(off);
+                if v == barefoc_registers::DISABLE_MODE_BRAKE {
+                    barefoc_registers::DISABLE_MODE_BRAKE
+                } else {
+                    barefoc_registers::DISABLE_MODE_COAST
+                }
+            })
+            .unwrap_or(barefoc_registers::DISABLE_MODE_COAST)
+    }
+
+    /// Set the per-slot motor disable mode for `slot` (`0..4`) in EEPROM.
+    /// Values other than `1` (`Brake`) are clamped to `0` (`Coast`).
+    pub fn set_disable_mode(&mut self, slot: usize, mode: u8) {
+        if let Some(off) = barefoc_registers::reg_motor_disable_mode(slot) {
+            let clamped = if mode == barefoc_registers::DISABLE_MODE_BRAKE {
+                barefoc_registers::DISABLE_MODE_BRAKE
+            } else {
+                barefoc_registers::DISABLE_MODE_COAST
+            };
+            self.write_u8(off, clamped);
         }
     }
 

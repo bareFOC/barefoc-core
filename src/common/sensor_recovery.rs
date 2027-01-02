@@ -3,12 +3,33 @@
 //! Hardware-agnostic consecutive-error debounce tracker used by firmware
 //! runners to decide when to invoke bus-level recovery.
 
-/// Default bound for one async sensor sample (500 µs leaves margin for a
-/// 6-byte I2C burst at 400 kHz while still bounding a wedged bus).
-pub const SENSOR_READ_TIMEOUT_US: u64 = 500;
+/// Default bound for one async sensor sample (2000 µs leaves comfortable
+/// margin for a 6-byte I2C burst at 100 kHz while still bounding a wedged bus).
+pub const SENSOR_READ_TIMEOUT_US: u64 = 2_000;
+
+/// Compute a bounded async sensor read timeout (µs) scaled for the active I2C
+/// bus frequency (2000 µs at ≤100 kHz, 600 µs at ≥400 kHz).
+#[inline]
+pub const fn sensor_read_timeout_us(bus_freq_hz: u32) -> u64 {
+    if bus_freq_hz >= 400_000 {
+        600
+    } else {
+        SENSOR_READ_TIMEOUT_US
+    }
+}
 
 /// Consecutive failures required before active bus recovery is triggered.
 pub const SENSOR_RECOVER_THRESHOLD: u8 = 3;
+
+/// Consecutive errors required before fast slot-level bus recovery triggers.
+pub const SENSOR_FAST_RECOVER_THRESHOLD: u8 = 5;
+
+/// Fast recovery cadence mask (32 ticks ≈ 32 ms on a 1 kHz control loop,
+/// clearing a wedged bus before `SENSOR_ERR_DEBOUNCE = 50` ms).
+pub const SENSOR_FAST_RECOVER_MASK: u32 = 0x1F;
+
+/// Slot stagger spacing (ticks) for fast recovery across shared-bus sensors.
+pub const SENSOR_FAST_RECOVER_STAGGER: u32 = 8;
 
 /// Tracks consecutive sensor read failures and signals when bus recovery is due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,21 +87,33 @@ impl Default for SensorErrorTracker {
     }
 }
 
-/// Rate-limited, slot-staggered brownout/fault recovery trigger (~1 Hz on a
-/// 1 kHz loop, staggered by `slot_idx * 32` ticks).
+/// Rate-limited, slot-staggered brownout/fault recovery trigger.
 ///
-/// Fires when consecutive bus errors reach [`SENSOR_RECOVER_THRESHOLD`] or
-/// when a 3D magnetic sensor reports an exact-zero field norm (typical of a
-/// brownout POR into standby where reads succeed with zero conversions).
+/// - When `consecutive_errors >=` [`SENSOR_FAST_RECOVER_THRESHOLD`] (`5`),
+///   fires quickly at a 32-tick cadence (~32 ms on a 1 kHz loop, staggered by
+///   `slot_idx * 8` ticks) so a wedged shared bus can self-recover before
+///   hitting a 50 ms sensor error debounce.
+/// - When `has_live_mag` is `true` and `mag_norm == 0.0` (typical of a
+///   brownout POR into standby where reads succeed with zero conversions),
+///   fires at the slow 1,024-tick cadence (~1 Hz, staggered by `slot_idx * 32`
+///   ticks). Pass `has_live_mag = false` on paths that do not actively poll
+///   magnetic vectors so cached zeros do not trigger false-positive recovery
+///   loops.
 #[inline]
 pub const fn should_recover_sensor_slot(
     consecutive_errors: u8,
     mag_norm: f32,
+    has_live_mag: bool,
     loop_count: u32,
     slot_idx: usize,
 ) -> bool {
-    let fault = consecutive_errors >= SENSOR_RECOVER_THRESHOLD || mag_norm == 0.0;
-    fault && (loop_count.wrapping_add((slot_idx as u32) * 32) & 0x3FF) == 0
+    if consecutive_errors >= SENSOR_FAST_RECOVER_THRESHOLD {
+        return (loop_count.wrapping_add((slot_idx as u32) * SENSOR_FAST_RECOVER_STAGGER)
+            & SENSOR_FAST_RECOVER_MASK)
+            == 0;
+    }
+    let mag_fault = has_live_mag && mag_norm == 0.0;
+    mag_fault && (loop_count.wrapping_add((slot_idx as u32) * 32) & 0x3FF) == 0
 }
 
 /// Action returned by [`evaluate_sensor_recovery`].
@@ -174,12 +207,40 @@ mod tests {
     }
 
     #[test]
+    fn test_sensor_read_timeout_us_scales_with_bus_freq() {
+        assert_eq!(SENSOR_READ_TIMEOUT_US, 2_000);
+        assert_eq!(sensor_read_timeout_us(100_000), 2_000);
+        assert_eq!(sensor_read_timeout_us(50_000), 2_000);
+        assert_eq!(sensor_read_timeout_us(400_000), 600);
+        assert_eq!(sensor_read_timeout_us(1_000_000), 600);
+    }
+
+    #[test]
     fn test_should_recover_sensor_slot_staggers_and_gates_on_fault() {
-        assert!(!should_recover_sensor_slot(0, 12.0, 0, 0));
-        assert!(should_recover_sensor_slot(3, 12.0, 0, 0));
-        assert!(should_recover_sensor_slot(0, 0.0, 0, 0));
-        assert!(!should_recover_sensor_slot(3, 0.0, 0, 1));
-        assert!(should_recover_sensor_slot(3, 0.0, 1024 - 32, 1));
+        // Below SENSOR_FAST_RECOVER_THRESHOLD (5), consecutive errors alone must NOT trigger.
+        for errs in 0..SENSOR_FAST_RECOVER_THRESHOLD {
+            assert!(!should_recover_sensor_slot(errs, 12.0, true, 0, 0));
+            assert!(!should_recover_sensor_slot(errs, 0.0, false, 0, 0));
+        }
+
+        // At >= 5 consecutive errors, triggers every 32 ticks, staggered by slot_idx * 8.
+        assert!(should_recover_sensor_slot(5, 12.0, false, 0, 0));
+        assert!(!should_recover_sensor_slot(5, 12.0, false, 1, 0));
+        assert!(!should_recover_sensor_slot(5, 12.0, false, 31, 0));
+        assert!(should_recover_sensor_slot(5, 12.0, false, 32, 0));
+
+        assert!(!should_recover_sensor_slot(5, 12.0, false, 0, 1));
+        assert!(should_recover_sensor_slot(5, 12.0, false, 24, 1));
+        assert!(should_recover_sensor_slot(5, 12.0, false, 56, 1));
+
+        assert!(!should_recover_sensor_slot(6, 12.0, false, 0, 2));
+        assert!(should_recover_sensor_slot(6, 12.0, false, 16, 2));
+
+        // Live exact-zero mag norm still uses the slow 1024-tick cadence, staggered by 32.
+        assert!(should_recover_sensor_slot(0, 0.0, true, 0, 0));
+        assert!(!should_recover_sensor_slot(0, 0.0, false, 0, 0));
+        assert!(!should_recover_sensor_slot(0, 0.0, true, 0, 1));
+        assert!(should_recover_sensor_slot(0, 0.0, true, 1024 - 32, 1));
     }
 
     #[test]

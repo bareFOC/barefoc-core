@@ -117,6 +117,10 @@ use super::*;
         table.write_u8(REG_SENSOR1_ANGLE_PLANE, 1);
         table.write_u8(REG_SENSOR2_ANGLE_PLANE, 2);
         table.write_u8(REG_SENSOR3_ANGLE_PLANE, 1);
+        table.write_u8(REG_SENSOR0_MAG_RANGE, 0x00);
+        table.write_u8(REG_SENSOR1_MAG_RANGE, 0x01);
+        table.write_u8(REG_SENSOR2_MAG_RANGE, 0x02);
+        table.write_u8(REG_SENSOR3_MAG_RANGE, 0x03);
         table.set_sensor_bus_addr(0, 0x35);
         table.set_sensor_bus_addr(1, 0x22);
         table.set_sensor_bus_addr(2, 0x78);
@@ -156,6 +160,10 @@ use super::*;
         assert_eq!(table.read_u8(REG_SENSOR1_ANGLE_PLANE), 1);
         assert_eq!(table.read_u8(REG_SENSOR2_ANGLE_PLANE), 2);
         assert_eq!(table.read_u8(REG_SENSOR3_ANGLE_PLANE), 1);
+        assert_eq!(table.read_u8(REG_SENSOR0_MAG_RANGE), 0x00);
+        assert_eq!(table.read_u8(REG_SENSOR1_MAG_RANGE), 0x01);
+        assert_eq!(table.read_u8(REG_SENSOR2_MAG_RANGE), 0x02);
+        assert_eq!(table.read_u8(REG_SENSOR3_MAG_RANGE), 0x03);
         assert_eq!(table.sensor_bus_addr(0), 0x35);
         assert_eq!(table.sensor_bus_addr(1), 0x22);
         assert_eq!(table.sensor_bus_addr(2), 0x78);
@@ -167,6 +175,59 @@ use super::*;
         assert_eq!(table.read_u8(REG_SENSOR_AVERAGING), 3);
         assert_eq!(table.read_u8(REG_SENSOR_CRC_ENABLE), 1);
         assert_eq!(table.read_u8(REG_SENSOR_TEMPCO), 2);
+    }
+
+    #[test]
+    fn test_sensor_mag_range_roundtrip_and_erased_default() {
+        let mut table = ControlTable::new();
+        // Factory default is 0x03 (XY=High, Z=High) for all slots.
+        for slot in 0..4 {
+            assert_eq!(table.sensor_mag_range(slot), 0x03);
+        }
+        // Round-trip every valid 2-bit combination and verify reserved bits are masked.
+        table.set_sensor_mag_range(0, 0x00);
+        table.set_sensor_mag_range(1, 0x01);
+        table.set_sensor_mag_range(2, 0x02);
+        table.set_sensor_mag_range(3, 0xFC | 0x02);
+        assert_eq!(table.sensor_mag_range(0), 0x00);
+        assert_eq!(table.sensor_mag_range(1), 0x01);
+        assert_eq!(table.sensor_mag_range(2), 0x02);
+        assert_eq!(table.sensor_mag_range(3), 0x02);
+        assert_eq!(table.read_u8(REG_SENSOR3_MAG_RANGE), 0x02);
+
+        // Erased flash (0xFF) masks to 0x03 (High/High).
+        table.write_u8(REG_SENSOR0_MAG_RANGE, 0xFF);
+        assert_eq!(table.sensor_mag_range(0), 0x03);
+        assert_eq!(table.sensor_mag_range(4), 0x03);
+    }
+
+    #[test]
+    fn test_disable_mode_roundtrip_and_erased_default() {
+        use barefoc_registers::{
+            DISABLE_MODE_BRAKE, DISABLE_MODE_COAST, REG_MOTOR0_DISABLE_MODE,
+            REG_MOTOR3_DISABLE_MODE,
+        };
+        let mut table = ControlTable::new();
+        // Factory default is 0 (Coast) for all motor slots.
+        for slot in 0..4 {
+            assert_eq!(table.disable_mode(slot), DISABLE_MODE_COAST);
+        }
+        // Round-trip valid values and clamp invalid values to Coast (0).
+        table.set_disable_mode(0, DISABLE_MODE_BRAKE);
+        table.set_disable_mode(1, DISABLE_MODE_COAST);
+        table.set_disable_mode(2, 0x02);
+        table.set_disable_mode(3, 0xFF);
+        assert_eq!(table.disable_mode(0), DISABLE_MODE_BRAKE);
+        assert_eq!(table.disable_mode(1), DISABLE_MODE_COAST);
+        assert_eq!(table.disable_mode(2), DISABLE_MODE_COAST);
+        assert_eq!(table.disable_mode(3), DISABLE_MODE_COAST);
+        assert_eq!(table.read_u8(REG_MOTOR0_DISABLE_MODE), DISABLE_MODE_BRAKE);
+        assert_eq!(table.read_u8(REG_MOTOR3_DISABLE_MODE), DISABLE_MODE_COAST);
+
+        // Erased flash (0xFF) safely reads back as Coast (0).
+        table.write_u8(REG_MOTOR0_DISABLE_MODE, 0xFF);
+        assert_eq!(table.disable_mode(0), DISABLE_MODE_COAST);
+        assert_eq!(table.disable_mode(4), DISABLE_MODE_COAST);
     }
 
     #[test]

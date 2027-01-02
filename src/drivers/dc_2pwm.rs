@@ -152,6 +152,22 @@ where
         }
     }
 
+    /// Place the H-bridge into slow-decay low-side short-brake (`IN1=1, IN2=1`).
+    ///
+    /// For DRV8411A-style 2-PWM H-bridges, driving both inputs high activates
+    /// both low-side FETs (slow decay / dynamic braking). `disable()` and
+    /// `set_pwm(0.0)` remain strictly Coast (`0, 0`).
+    fn brake(&mut self) {
+        let active = self.params.enable_active_high;
+        if let Some(en) = self.enable.as_mut() {
+            let _ = if active { en.set_high() } else { en.set_low() };
+        }
+        let max1 = self.pin1.max_duty_cycle();
+        let max2 = self.pin2.max_duty_cycle();
+        let _ = self.pin1.set_duty_cycle(max1);
+        let _ = self.pin2.set_duty_cycle(max2);
+    }
+
     /// Set phase voltage to the hardware with half-bridge zero-before-drive sequencing.
     ///
     /// Mirrors upstream `DCDriver2PWM::setPwm(float U)`
@@ -374,6 +390,51 @@ mod tests {
 
         driver.enable();
         driver.disable();
+
+        p1.done();
+        p2.done();
+        en.done();
+    }
+
+    #[test]
+    fn test_brake_sets_both_pins_to_max_duty() {
+        let exp1 = [
+            PwmTransaction::max_duty_cycle(MAX_DUTY),
+            PwmTransaction::set_duty_cycle(MAX_DUTY),
+        ];
+        let exp2 = [
+            PwmTransaction::max_duty_cycle(MAX_DUTY),
+            PwmTransaction::set_duty_cycle(MAX_DUTY),
+        ];
+        let mut p1 = PwmMock::new(&exp1);
+        let mut p2 = PwmMock::new(&exp2);
+
+        let mut driver = DCDriver2PWM::without_enable(&mut p1, &mut p2);
+        driver.brake();
+
+        p1.done();
+        p2.done();
+    }
+
+    #[test]
+    fn test_brake_with_enable_asserts_enable_and_max_duty() {
+        let exp1 = [
+            PwmTransaction::max_duty_cycle(MAX_DUTY),
+            PwmTransaction::set_duty_cycle(MAX_DUTY),
+        ];
+        let exp2 = [
+            PwmTransaction::max_duty_cycle(MAX_DUTY),
+            PwmTransaction::set_duty_cycle(MAX_DUTY),
+        ];
+        let mut p1 = PwmMock::new(&exp1);
+        let mut p2 = PwmMock::new(&exp2);
+
+        let pin_exp = [PinTransaction::set(PinStateMock::High)];
+        let mut en = PinMock::new(&pin_exp);
+
+        let mut driver = DCDriver2PWM::new(&mut p1, &mut p2, Some(&mut en));
+        driver.params_mut().enable_active_high = true;
+        driver.brake();
 
         p1.done();
         p2.done();

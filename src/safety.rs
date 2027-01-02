@@ -200,11 +200,95 @@ const DISARM_FAULT_MASK: u16 = error_flags::OVERCURRENT
     | error_flags::COMM_TIMEOUT
     | error_flags::DESYNC;
 
+/// Fault bits that apply board-wide across all actuator channels when asserted
+/// by any motor or latched in the control table.
+pub const BOARD_GLOBAL_ERROR_MASK: u16 = error_flags::FLASH_CORRUPT
+    | error_flags::DRIVER_FAULT
+    | error_flags::OVERHEAT_MCU
+    | error_flags::UNDERVOLTAGE
+    | error_flags::OVERVOLTAGE;
+
+/// Board-global fault bits that remain latched in the control table even when
+/// no individual motor supervisor currently asserts them.
+pub const LATCHED_GLOBAL_ERROR_MASK: u16 =
+    error_flags::FLASH_CORRUPT | error_flags::DRIVER_FAULT;
+
+/// Result of aggregating per-motor supervisor fault bitmasks with existing
+/// control-table global latch bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregatedFaults {
+    /// Fault bits that propagate to every motor channel's `hardware_error_status`.
+    pub board_global: u16,
+    /// Combined fault bitmask to publish into the shared `ControlTable`.
+    pub control_table: u16,
+}
+
+/// Aggregate per-motor fault flags with latched board-global bits from the
+/// existing `ControlTable::hardware_error_status()`.
+///
+/// - Bits in [`LATCHED_GLOBAL_ERROR_MASK`] are preserved from `existing_ct_err`
+///   even when all `motor_faults` are `0`.
+/// - Non-latched bits in `existing_ct_err` (e.g. a cleared per-motor
+///   `SENSOR_FAULT`) are dropped when no motor currently asserts them.
+/// - Any bit in [`BOARD_GLOBAL_ERROR_MASK`] asserted by any motor promotes into
+///   `board_global`.
+/// - `control_table` equals `board_global | union(motor_faults)`.
+#[inline]
+pub fn aggregate_hardware_faults(existing_ct_err: u16, motor_faults: &[u16]) -> AggregatedFaults {
+    let mut all_motor_faults = 0u16;
+    for &f in motor_faults {
+        all_motor_faults |= f;
+    }
+    let latched_global = existing_ct_err & LATCHED_GLOBAL_ERROR_MASK;
+    let board_global = latched_global | (all_motor_faults & BOARD_GLOBAL_ERROR_MASK);
+    let control_table = board_global | all_motor_faults;
+    AggregatedFaults {
+        board_global,
+        control_table,
+    }
+}
+
+/// Sub-cause code recorded when [`error_flags::SENSOR_FAULT`] is latched.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SensorFaultCause {
+    /// No sensor fault recorded since initialization or `clear_faults()`.
+    #[default]
+    None = 0,
+    /// Communication bus NACK, timeout, or peripheral disconnected.
+    Disconnected = 1,
+    /// Frame CRC / parity check failed.
+    CrcError = 2,
+    /// Magnetic field out of range (too weak / too strong / loss of magnet).
+    MagFieldFault = 3,
+    /// Sensor angle was `NaN` or `Inf`.
+    NonFinite = 4,
+    /// Single-tick angle delta exceeded `max_angle_jump_rad`.
+    AngleJump = 5,
+    /// Consecutive samples frozen despite commanded motion or stale timestamp.
+    FrozenSample = 6,
+}
+
+impl SensorFaultCause {
+    /// Map a [`SensorStatus`] to its corresponding [`SensorFaultCause`].
+    #[inline]
+    pub const fn from_sensor_status(status: SensorStatus) -> Self {
+        match status {
+            SensorStatus::Ok => Self::None,
+            SensorStatus::Disconnected => Self::Disconnected,
+            SensorStatus::CrcError => Self::CrcError,
+            SensorStatus::MagFieldFault => Self::MagFieldFault,
+            SensorStatus::FrozenSample => Self::FrozenSample,
+        }
+    }
+}
+
 /// Stateful, zero-heap, `O(1)` per-tick safety supervisor.
 #[derive(Debug, Clone)]
 pub struct SafetySupervisor {
     config: SafetyConfig,
     latched_faults: u16,
+    last_sensor_fault_cause: u8,
     i2t_energy: f32,
     was_enabled: bool,
     prev_drive_sign: i8,
@@ -225,6 +309,7 @@ impl SafetySupervisor {
         Self {
             config,
             latched_faults: 0,
+            last_sensor_fault_cause: 0,
             i2t_energy: 0.0,
             was_enabled: false,
             prev_drive_sign: 0,
@@ -270,9 +355,33 @@ impl SafetySupervisor {
         self.i2t_energy
     }
 
+    /// Return the first [`SensorFaultCause`] code latched since boot or
+    /// [`Self::clear_faults`].
+    #[inline]
+    pub const fn last_sensor_fault_cause(&self) -> u8 {
+        self.last_sensor_fault_cause
+    }
+
+    /// Reset the previous-angle sample used by the single-tick angle-jump guard.
+    /// Call whenever the reported shaft angle frame changes discontinuously
+    /// (e.g. `sensor_direction` flip or mechanical zero update) while enabled.
+    #[inline]
+    pub fn reset_angle_tracking(&mut self) {
+        self.has_prev_angle = false;
+    }
+
+    /// Record a [`SensorFaultCause`] if no earlier cause is already latched.
+    #[inline]
+    fn record_sensor_fault_cause(&mut self, cause: SensorFaultCause) {
+        if self.last_sensor_fault_cause == SensorFaultCause::None as u8 {
+            self.last_sensor_fault_cause = cause as u8;
+        }
+    }
+
     /// Clear all latched faults and reset internal accumulators/timers.
     pub fn clear_faults(&mut self) {
         self.latched_faults = 0;
+        self.last_sensor_fault_cause = 0;
         self.i2t_energy = 0.0;
         self.stall_elapsed_us = 0;
         self.grace_remaining_us = 0;
@@ -389,6 +498,9 @@ impl SafetySupervisor {
         );
         if input.enabled && is_closed_loop && input.sensor_status != SensorStatus::Ok {
             self.latched_faults |= error_flags::SENSOR_FAULT;
+            self.record_sensor_fault_cause(SensorFaultCause::from_sensor_status(
+                input.sensor_status,
+            ));
         }
 
         // 8. Stepper following-error desync guard
@@ -429,11 +541,13 @@ impl SafetySupervisor {
         if input.enabled && is_closed_loop && self.config.max_angle_jump_rad > 0.0 {
             if !input.angle.is_finite() {
                 self.latched_faults |= error_flags::SENSOR_FAULT;
+                self.record_sensor_fault_cause(SensorFaultCause::NonFinite);
             } else {
                 if self.has_prev_angle
                     && libm::fabsf(input.angle - self.prev_angle) > self.config.max_angle_jump_rad
                 {
                     self.latched_faults |= error_flags::SENSOR_FAULT;
+                    self.record_sensor_fault_cause(SensorFaultCause::AngleJump);
                 }
                 self.prev_angle = input.angle;
                 self.has_prev_angle = true;
@@ -849,11 +963,58 @@ mod tests {
         inp.angle = 0.5;
         assert!(!sup.evaluate(&inp).disarm);
 
-        // Sudden 2.0 rad jump in 1 ms -> SENSOR_FAULT
+        // Sudden 2.0 rad jump in 1 ms -> SENSOR_FAULT (AngleJump)
         inp.angle = 2.5;
         let out = sup.evaluate(&inp);
         assert!(out.disarm);
         assert_ne!(out.fault_flags & error_flags::SENSOR_FAULT, 0);
+        assert_eq!(sup.last_sensor_fault_cause(), SensorFaultCause::AngleJump as u8);
+
+        // First cause is preserved even if a later CrcError arrives before clear_faults()
+        inp.sensor_status = SensorStatus::CrcError;
+        let _ = sup.evaluate(&inp);
+        assert_eq!(sup.last_sensor_fault_cause(), SensorFaultCause::AngleJump as u8);
+
+        // clear_faults() resets sub-cause to None
+        sup.clear_faults();
+        assert_eq!(sup.last_sensor_fault_cause(), SensorFaultCause::None as u8);
+    }
+
+    #[test]
+    fn test_sensor_fault_causes_and_reset_angle_tracking() {
+        let mut cfg = SafetyConfig::default();
+        cfg.max_angle_jump_rad = 1.0;
+        let mut sup = SafetySupervisor::new(cfg);
+        let mut inp = base_input();
+
+        // reset_angle_tracking prevents false AngleJump when angle frame flips
+        inp.angle = 1.2;
+        assert!(!sup.evaluate(&inp).disarm);
+        sup.reset_angle_tracking();
+        inp.angle = -1.2;
+        assert!(!sup.evaluate(&inp).disarm);
+        assert_eq!(sup.last_sensor_fault_cause(), SensorFaultCause::None as u8);
+
+        // NonFinite -> cause 4
+        inp.angle = f32::NAN;
+        assert!(sup.evaluate(&inp).disarm);
+        assert_eq!(sup.last_sensor_fault_cause(), SensorFaultCause::NonFinite as u8);
+
+        // Status mappings
+        for (status, expected) in [
+            (SensorStatus::Disconnected, SensorFaultCause::Disconnected),
+            (SensorStatus::CrcError, SensorFaultCause::CrcError),
+            (SensorStatus::MagFieldFault, SensorFaultCause::MagFieldFault),
+            (SensorStatus::FrozenSample, SensorFaultCause::FrozenSample),
+        ] {
+            sup.clear_faults();
+            let mut s_inp = base_input();
+            s_inp.sensor_status = status;
+            let out = sup.evaluate(&s_inp);
+            assert!(out.disarm);
+            assert_ne!(out.fault_flags & error_flags::SENSOR_FAULT, 0);
+            assert_eq!(sup.last_sensor_fault_cause(), expected as u8);
+        }
     }
 
     #[test]
@@ -889,5 +1050,40 @@ mod tests {
             }
         }
         assert!(tripped);
+    }
+
+    #[test]
+    fn aggregate_hardware_faults_preserves_latched_and_drops_cleared_bits() {
+        // 1. Latched global bits persist even when all motor_faults are 0.
+        let existing = error_flags::FLASH_CORRUPT | error_flags::DRIVER_FAULT;
+        let agg = aggregate_hardware_faults(existing, &[0, 0, 0]);
+        assert_eq!(agg.board_global, existing);
+        assert_eq!(agg.control_table, existing);
+
+        // 2. Non-latched bits in existing_ct_err (e.g. cleared SENSOR_FAULT) are dropped.
+        let existing_with_stale =
+            error_flags::FLASH_CORRUPT | error_flags::SENSOR_FAULT | error_flags::STALL;
+        let agg = aggregate_hardware_faults(existing_with_stale, &[0, 0, 0]);
+        assert_eq!(agg.board_global, error_flags::FLASH_CORRUPT);
+        assert_eq!(agg.control_table, error_flags::FLASH_CORRUPT);
+        assert_eq!(agg.control_table & error_flags::SENSOR_FAULT, 0);
+        assert_eq!(agg.control_table & error_flags::STALL, 0);
+
+        // 3. Motor-local faults stay out of board_global; supply/MCU thermal faults promote.
+        let faults = [
+            error_flags::SENSOR_FAULT,
+            error_flags::UNDERVOLTAGE | error_flags::STALL,
+            error_flags::OVERVOLTAGE | error_flags::OVERHEAT_MCU,
+        ];
+        let agg = aggregate_hardware_faults(0, &faults);
+        let expected_global =
+            error_flags::UNDERVOLTAGE | error_flags::OVERVOLTAGE | error_flags::OVERHEAT_MCU;
+        let union = faults[0] | faults[1] | faults[2];
+        assert_eq!(agg.board_global, expected_global);
+        assert_eq!(agg.board_global & error_flags::SENSOR_FAULT, 0);
+        assert_eq!(agg.board_global & error_flags::STALL, 0);
+
+        // 4. control_table == board_global | union(motor_faults).
+        assert_eq!(agg.control_table, agg.board_global | union);
     }
 }

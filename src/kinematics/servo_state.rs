@@ -75,6 +75,9 @@ pub struct SharedServoState {
     pub sensor_averaging: u8,
     pub sensor_crc_enable: u8,
     pub sensor_fault_status: u8,
+    /// First `SENSOR_FAULT` sub-cause code reported by `SafetySupervisor`
+    /// (`0=None, 1=Disconnected, 2=CrcError, 3=MagFieldFault, 4=NonFinite, 5=AngleJump, 6=FrozenSample`).
+    pub sensor_fault_cause: u8,
     pub sensor_tempco: u8,
     pub sensor_read_mode: u8,
     pub sensor_gain_channel: u8,
@@ -83,6 +86,8 @@ pub struct SharedServoState {
     pub sensor_offset_2: i8,
     /// Sensor direction sign (`1` = `Direction::CW`, `-1` = `Direction::CCW`).
     pub sensor_direction: i8,
+    /// Per-motor disable mode (`0` = Coast / Hi-Z, `1` = Brake / slow-decay short-brake).
+    pub disable_mode: u8,
     pub mag_x: f32,
     pub mag_y: f32,
     pub mag_z: f32,
@@ -120,6 +125,7 @@ impl SharedServoState {
             sensor_averaging: 0,
             sensor_crc_enable: 0,
             sensor_fault_status: 0,
+            sensor_fault_cause: 0,
             sensor_tempco: 0,
             sensor_read_mode: 0,
             sensor_gain_channel: 0,
@@ -127,6 +133,7 @@ impl SharedServoState {
             sensor_offset_1: 0,
             sensor_offset_2: 0,
             sensor_direction: -1,
+            disable_mode: 0,
             mag_x: 0.0,
             mag_y: 0.0,
             mag_z: 0.0,
@@ -164,6 +171,7 @@ impl SharedServoState {
         self.sensor_offset_1 = other.sensor_offset_1;
         self.sensor_offset_2 = other.sensor_offset_2;
         self.sensor_direction = other.sensor_direction;
+        self.disable_mode = other.disable_mode;
     }
 
     /// Copy runner-owned read-only telemetry fields from another state, leaving
@@ -179,6 +187,7 @@ impl SharedServoState {
         self.temperature_c = other.temperature_c;
         self.status = other.status;
         self.sensor_fault_status = other.sensor_fault_status;
+        self.sensor_fault_cause = other.sensor_fault_cause;
         self.mag_x = other.mag_x;
         self.mag_y = other.mag_y;
         self.mag_z = other.mag_z;
@@ -259,6 +268,7 @@ impl SharedServoState {
             if zo.is_finite() {
                 m.zero_offset = zo;
             }
+            m.disable_mode = table.disable_mode(i);
             if persisted_min_pos.is_finite()
                 && persisted_max_pos.is_finite()
                 && persisted_min_pos < persisted_max_pos
@@ -308,6 +318,7 @@ impl SharedServoState {
         for (i, m) in motors.iter().take(4).enumerate() {
             table.set_motor_sensor_direction(i, m.sensor_direction as u8);
             table.set_motor_homing_offset(i, m.zero_offset);
+            table.set_disable_mode(i, m.disable_mode);
         }
     }
 }
